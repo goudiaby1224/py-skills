@@ -1,0 +1,11 @@
+{
+  "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
+  "name": "effective-python",
+  "version": "2.0.0",
+  "description": "Fourteen agent skills, one per chapter of Effective Python (3rd ed.), covering Items 1-125 with guidance checked against Python 3.9 through 3.15, plus a custom agent and skill for authoring in-house Copilot agents and skills.",
+  "author": {
+    "name": "Noel Goudiaby",
+    "email": "goudiaby1224@gmail.com"
+  },
+  "keywords": ["python", "effective-python", "best-practices", "code-review", "refactoring", "skills", "python-3.9", "custom-agents", "copilot-customization"]
+}

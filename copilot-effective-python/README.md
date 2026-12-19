@@ -1,0 +1,115 @@
+# Effective Python: GitHub Copilot plugin
+
+A GitHub Copilot plugin with three parts:
+
+- **Fourteen chapter skills.** One for each chapter of Brett Slatkin's *Effective Python*, third edition, covering Items 1-125 as original, practical development instructions. The source was the ebook supplied by the user, and its contents are not bundled here.
+- **A custom agent, `copilot-agent-skill-author`.** It writes, packages, and reviews in-house Copilot agents and skills.
+- **The agent's companion skill, `authoring-copilot-agents-and-skills`.** It holds the agent's rules, a reference, a validator, and an offline Copilot CLI probe.
+
+Each skill works on its own. The collection is written in English, and it adapts advice to the target project's supported Python versions rather than assuming the newest interpreter.
+
+## Python version support
+
+The chapter skills target projects on **Python 3.9 through 3.15**:
+
+- **Version gates.** Every feature newer than 3.9 is labeled with its minimum version (for example "Python 3.11+") and paired with a 3.9-compatible fallback.
+- **Later changes.** Behavior that is deprecated, removed, or changed in later releases is called out, for example PEP 649 annotations and the `multiprocessing` default start method in 3.14, and lazy imports and the UTF-8 default in 3.15.
+- **Version notes.** Each skill ends its decision guidance with a "Version notes" table of further version-sensitive behavior in its chapter.
+- **Verification.** Each skill's verification asks for checks on both the oldest and the newest supported interpreter.
+
+Python 3.9 reached end of life upstream in October 2025. The skills still support it because the minimum version is the project's decision. They never raise `requires-python` to simplify a change. The helper scripts in this plugin use only the standard library and run on Python 3.9-3.15.
+
+## Plugin layout
+
+```text
+copilot-effective-python/
+├── plugin.json                          # Agent Plugins 1.0 manifest (name: effective-python)
+├── .github/plugin/marketplace.json      # lets this folder or repo act as a one-plugin marketplace
+├── com.github.copilot/agents/
+│   └── copilot-agent-skill-author.agent.md
+├── skills/
+│   ├── <chapter-topic>/SKILL.md                    (14 chapter skills, such as functions/)
+│   └── authoring-copilot-agents-and-skills/
+│       ├── SKILL.md
+│       ├── references/copilot-customization-reference.md
+│       └── scripts/validate_copilot_customizations.py, probe_copilot_cli.py
+├── tests/                               # stdlib unittest suites: validator, probe, and Python version-claim checks
+├── COVERAGE.md
+└── VALIDATION.md
+```
+
+Copilot discovers skills in the immediate subdirectories of `skills/` that contain a `SKILL.md`. Because the manifest uses the Agent Plugins 1.0 schema, Copilot loads custom agents only from `com.github.copilot/agents/`. It ignores a root `agents/` folder.
+
+### Skill names
+
+Each chapter skill is named after its chapter's topic, such as `functions` or `testing-and-debugging`. Before version 2.0.0 the names were `effective-python-NN-<topic>`. Update prompts that use the old names, and delete copied folders that still have them.
+
+The names are short, so check for clashes. Copilot loads one skill per name and prints no message about the others. With the plugin installed, a project or personal skill named `functions` hides the plugin's `functions` (observed in Copilot CLI 1.0.124).
+
+## Install the plugin (GitHub Copilot CLI)
+
+Register this folder, or the GitHub repository that holds it, as a marketplace, then install by name. Use an absolute path for a local marketplace; a relative path such as `owner/repo` can be read as a GitHub repository.
+
+```sh
+copilot plugin marketplace add /absolute/path/to/copilot-effective-python
+copilot plugin install effective-python@effective-python-marketplace
+```
+
+A local marketplace is loaded live from disk, so edits take effect in the next session. To try the plugin for one session without installing it, run `copilot --plugin-dir ./copilot-effective-python`. Direct path installs still work but are deprecated. See [GitHub's CLI plugin reference](https://docs.github.com/en/copilot/reference/cli-plugin-reference).
+
+Plugin agents are namespaced by plugin. Select the authoring agent as `effective-python:copilot-agent-skill-author`. The bare agent name fails with "No such agent".
+
+```sh
+copilot --agent effective-python:copilot-agent-skill-author -p "Create a release-notes skill with a Python helper for our plugin"
+```
+
+In an interactive session, use `/agent` to pick it and `/skills` to list the skills.
+
+## Use without the plugin
+
+- **Skills.** Copy any `skills/<name>/` folder into a repository's `.github/skills/` directory, or into `~/.copilot/skills/` for personal use. Keep folder names and the exact `SKILL.md` filename unchanged.
+- **Agent.** Copy `com.github.copilot/agents/copilot-agent-skill-author.agent.md` into `.github/agents/` or `~/.copilot/agents/`. Copy the `authoring-copilot-agents-and-skills` skill folder with it, because the agent loads that skill. Without it, the agent works from its built-in rules and reports that the bundled checks could not run.
+- **Copilot cloud agent on GitHub.com.** It does not load plugins. Commit the agent file to `.github/agents/` and the skill folders to `.github/skills/` on the default branch.
+- **VS Code.** It can load this folder as an agent plugin. See [VS Code agent plugins](https://code.visualstudio.com/docs/copilot/customization/agent-plugins).
+
+See [GitHub's supported locations](https://docs.github.com/en/copilot/concepts/agents/about-agent-skills).
+
+## Example requests
+
+- "Use the loops-and-iterators skill to fix this CSV normalization function for generator inputs without unbounded buffering. The project supports Python 3.9."
+- "Use the concurrency-and-parallelism skill to stop this async service from blocking on its SDK. Verify timeout and shutdown behavior."
+- "Use the testing-and-debugging skill to add a deterministic regression test for this failure."
+- With the authoring agent: "Create an in-house `python-api-reviewer` agent and a supporting skill in our plugin, restricted to read, search, edit, and shell tools, and verify that they load in Copilot CLI."
+
+Copilot selects relevant skills from their descriptions and the request; naming a skill makes your intent explicit. See [how Copilot uses skills](https://docs.github.com/en/copilot/how-tos/copilot-on-github/customize-copilot/customize-cloud-agent/add-skills#how-copilot-uses-agent-skills).
+
+## Checks
+
+Run these from the plugin root. The scripts and tests use only the Python standard library; the probe also needs Copilot CLI, and the test loop uses `uv` to run each interpreter. For a complete syntax check of helper scripts, also run the validator under the oldest supported Python.
+
+```sh
+# Static checks for agents, skills, plugin.json, and marketplace.json (exit 1 on errors)
+python3 skills/authoring-copilot-agents-and-skills/scripts/validate_copilot_customizations.py --strict .
+
+# What Copilot CLI actually loads: offline, isolated COPILOT_HOME, no model quota
+python3 skills/authoring-copilot-agents-and-skills/scripts/probe_copilot_cli.py . --agent copilot-agent-skill-author
+
+# Validator tests, probe tests, and the skills' Python version claims, on every supported interpreter
+for v in 3.9 3.10 3.11 3.12 3.13 3.14 3.15; do uv run --no-project --python $v python -B -m unittest discover -s tests; done
+```
+
+## Scope and validation
+
+These skills are focused development guides. They do not copy the chapters and do not replace the book. They support requested implementation, refactoring, debugging, and review while preserving project contracts and authorization boundaries. Their metadata pre-approves no tool permissions.
+
+`VALIDATION.md` records what was checked and how:
+
+- what changed in version 2.0.0, with the agent runs behind its code-shape guidance
+- the Python 3.9-3.15 review, with every version claim probed on real interpreters
+- format validation
+- the Copilot CLI loading and install checks
+- the limits of that evidence
+
+## Chapter map
+
+See `COVERAGE.md` for every chapter, its item range, and its skill path. Each decision bullet inside a skill keeps its item number for traceability.

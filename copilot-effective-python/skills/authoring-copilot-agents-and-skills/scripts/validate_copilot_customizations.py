@@ -1,0 +1,1273 @@
+#!/usr/bin/env python3
+"""Validate GitHub Copilot custom agents, agent skills, plugins, and marketplaces.
+
+Standard library only; runs on Python 3.9 and newer. The checks encode the
+Agent Skills specification, the Agent Plugins 1.0 manifest schema, GitHub's
+custom-agent reference, and behavior observed in Copilot CLI 1.0.86 and 1.0.89
+(a malformed agent disappears without any message; a malformed skill does not load).
+
+Usage:
+    python3 validate_copilot_customizations.py [--json] [--strict]
+        [--python-min 3.9] PATH [PATH ...]
+
+PATH may be a plugin root, a repository root (scans .github/agents,
+.github/skills, .agents/skills, .claude/skills), a skill directory, a skills/
+directory, a SKILL.md, an *.agent.md, a plugin.json, or a marketplace.json.
+
+Exit status: 0 when no errors were found (warnings allowed unless --strict),
+1 when errors were found, 2 for usage problems.
+"""
+from __future__ import annotations
+
+import argparse
+import ast
+import json
+import re
+import sys
+import warnings
+from dataclasses import asdict, dataclass
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Set, Tuple
+
+AP1_SCHEMA = "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json"
+AP1_MCP_SCHEMA = "https://agent-plugins.org/schemas/1.0.0/mcp.schema.json"
+AP1_KEYS = {"$schema", "name", "version", "description", "author", "homepage",
+            "repository", "license", "keywords", "extensions"}
+LEGACY_KEYS = {"name", "version", "description", "author", "homepage", "repository",
+               "license", "keywords", "agents", "skills", "commands", "hooks",
+               "mcpServers", "lspServers", "extensions", "category", "tags"}
+AP1_PLUGIN_NAME = re.compile(r"^(?!.*(?:--|\.\.))[a-z0-9](?:[a-z0-9.-]*[a-z0-9])?$")
+LEGACY_PLUGIN_NAME = re.compile(r"^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?$")
+MARKET_NAME = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9.-]*[A-Za-z0-9])?$")
+SKILL_NAME = re.compile(r"^[a-z0-9]+(?:-[a-z0-9]+)*$")
+AGENT_FILE_CHARS = re.compile(r"^[A-Za-z0-9._-]+$")
+AGENT_FILE_STYLE = re.compile(r"^[a-z0-9]+(?:[.-][a-z0-9]+)*$")
+
+SKILL_KEYS = {"name", "description", "license", "compatibility", "metadata",
+              "allowed-tools", "argument-hint", "user-invocable",
+              "disable-model-invocation", "context"}
+AGENT_KEYS = {"name", "description", "tools", "model", "target", "infer",
+              "disable-model-invocation", "user-invocable", "mcp-servers", "metadata",
+              "handoffs", "argument-hint", "agents", "model-policy", "reasoning-effort",
+              "include-custom-instructions", "deferred-tool-loading", "strict-tools-list"}
+AGENT_BOOL_KEYS = ("disable-model-invocation", "user-invocable",
+                   "include-custom-instructions", "deferred-tool-loading", "strict-tools-list")
+REASONING_EFFORTS = {"none", "minimal", "low", "medium", "high", "xhigh", "max"}
+TOOL_ALIASES = {"read", "edit", "search", "execute", "agent", "web", "todo"}
+TOOL_COMPAT = {"shell", "bash", "powershell", "notebookread", "view", "multiedit", "write",
+               "notebookedit", "grep", "glob", "custom-agent", "task", "websearch",
+               "webfetch", "todowrite"}
+NAMESPACED_TOOL = re.compile(r"^[A-Za-z0-9_.-]+/(?:\*|[A-Za-z0-9_.-]+)$")
+CREDENTIAL_HEADERS = {"authorization", "proxy-authorization", "cookie", "set-cookie",
+                      "api-key", "x-api-key", "x-api-token", "x-auth-token",
+                      "x-access-token", "access-token"}
+AGENT_BODY_LIMIT = 30000
+MAX_ASSET_BYTES = 5 * 1024 * 1024
+LINK = re.compile(r"\[[^\]]*\]\(([^)\s]+)(?:\s+\"[^\"]*\")?\)")
+
+
+@dataclass
+class Finding:
+    level: str
+    path: str
+    message: str
+    line: Optional[int] = None
+
+
+class YamlError(ValueError):
+    def __init__(self, message: str, line: Optional[int] = None) -> None:
+        super().__init__(message)
+        self.line = line
+
+
+class YamlUnsupported(YamlError):
+    """Valid YAML that this subset parser does not interpret (anchors, aliases, ...)."""
+
+
+def js_length(text: str) -> int:
+    """Length as Copilot measures it: UTF-16 code units, like JavaScript's String.length."""
+    return len(text.encode("utf-16-le")) // 2
+
+
+# --------------------------------------------------------------------------
+# A small YAML subset parser for frontmatter (block maps and sequences, flow
+# collections, quoted, plain, and block scalars). Results do not depend on
+# whether PyYAML is installed. Scalars follow the YAML 1.2 core schema.
+# --------------------------------------------------------------------------
+
+_INT = re.compile(r"^[-+]?[0-9]+$")
+_FLOAT = re.compile(r"^[-+]?(?:[0-9]+\.[0-9]*|\.[0-9]+)(?:[eE][-+]?[0-9]+)?$")
+
+
+def _typed(text: str) -> Any:
+    if text in ("", "~", "null", "Null", "NULL"):
+        return None
+    if text in ("true", "True", "TRUE"):
+        return True
+    if text in ("false", "False", "FALSE"):
+        return False
+    if _INT.match(text):
+        return int(text)
+    if _FLOAT.match(text):
+        return float(text)
+    return text
+
+
+_ESCAPES = {"0": "\0", "a": "\a", "b": "\b", "t": "\t", "\t": "\t", "n": "\n", "v": "\v",
+            "f": "\f", "r": "\r", "e": "\x1b", " ": " ", '"': '"', "/": "/", "\\": "\\",
+            "N": "\x85", "_": "\xa0", "L": "\u2028", "P": "\u2029"}
+
+
+def _decode_double(text: str, lineno: int) -> str:
+    """Decode the escape sequences of a YAML double-quoted scalar."""
+    out: List[str] = []
+    i = 0
+    while i < len(text):
+        ch = text[i]
+        if ch != "\\":
+            out.append(ch)
+            i += 1
+            continue
+        nxt = text[i + 1:i + 2]
+        if nxt in _ESCAPES and nxt:
+            out.append(_ESCAPES[nxt])
+            i += 2
+            continue
+        width = {"x": 2, "u": 4, "U": 8}.get(nxt)
+        digits = text[i + 2:i + 2 + width] if width else ""
+        if width and len(digits) == width and re.match(r"^[0-9A-Fa-f]+$", digits):
+            out.append(chr(int(digits, 16)))
+            i += 2 + width
+            continue
+        raise YamlError(f"invalid escape sequence '\\{nxt}' in a double-quoted scalar", lineno)
+    return "".join(out)
+
+
+def _check_plain_start(text: str, lineno: int) -> None:
+    """Reject unquoted values that YAML cannot start a plain scalar with."""
+    if text[:1] in ("`", "@", "%", ",", "]", "}"):
+        raise YamlError(f"found character {text[0]!r} that cannot start an unquoted value; "
+                        "quote the value", lineno)
+    if re.match(r"^[-?:](\s|$)", text):
+        raise YamlError(f"an unquoted value cannot start with {text[0]!r} followed by a space "
+                        "(read as YAML structure); quote the value", lineno)
+
+
+def _strip_comment(text: str) -> str:
+    """Remove a trailing ' #' comment outside quotes."""
+    quote = None
+    for i, ch in enumerate(text):
+        if quote:
+            if ch == quote:
+                quote = None
+        elif ch in "\"'" and (i == 0 or text[i - 1] in " [{,:"):
+            quote = ch
+        elif ch == "#" and (i == 0 or text[i - 1] in " \t"):
+            return text[:i].rstrip()
+    return text.rstrip()
+
+
+class MiniYaml:
+    def __init__(self, source: str, first_line: int = 2) -> None:
+        self.lines: List[Tuple[int, int, str]] = []  # (lineno, indent, raw text)
+        for offset, raw in enumerate(source.split("\n")):
+            raw = raw.rstrip("\r")
+            lineno = first_line + offset
+            stripped = raw.lstrip(" ")
+            if raw.strip() and "\t" in raw[:len(raw) - len(raw.lstrip())]:
+                raise YamlError("tab characters are not allowed in YAML indentation", lineno)
+            self.lines.append((lineno, len(raw) - len(stripped), raw))
+        self.pos = 0
+
+    # -- helpers ---------------------------------------------------------
+    def _skip_blank(self) -> None:
+        while self.pos < len(self.lines):
+            text = self.lines[self.pos][2].strip()
+            if text and not text.startswith("#"):
+                return
+            self.pos += 1
+
+    def parse(self) -> Any:
+        self._skip_blank()
+        if self.pos >= len(self.lines):
+            return None
+        for _, _, raw in self.lines:
+            if raw.strip() in ("---", "..."):
+                raise YamlError("multiple YAML documents in frontmatter")
+        value = self._block(self.lines[self.pos][1])
+        self._skip_blank()
+        if self.pos < len(self.lines):
+            lineno, _, raw = self.lines[self.pos]
+            raise YamlError(f"unexpected content: {raw.strip()[:60]!r}", lineno)
+        return value
+
+    def _block(self, indent: int) -> Any:
+        self._skip_blank()
+        lineno, ind, raw = self.lines[self.pos]
+        text = raw.strip()
+        if text == "-" or text.startswith("- "):
+            return self._sequence(ind)
+        return self._mapping(ind)
+
+    def _mapping(self, indent: int) -> Dict[str, Any]:
+        result: Dict[str, Any] = {}
+        while True:
+            self._skip_blank()
+            if self.pos >= len(self.lines):
+                return result
+            lineno, ind, raw = self.lines[self.pos]
+            if ind < indent:
+                return result
+            if ind > indent:
+                raise YamlError("unexpected indentation", lineno)
+            text = raw.strip()
+            if text == "-" or text.startswith("- "):
+                raise YamlError("sequence item where a mapping key was expected", lineno)
+            key, rest = self._split_key(text, lineno)
+            if key in result:
+                raise YamlError(f"duplicate key {key!r}", lineno)
+            self.pos += 1
+            result[key] = self._value(rest, indent, lineno)
+
+    def _sequence(self, indent: int) -> List[Any]:
+        result: List[Any] = []
+        while True:
+            self._skip_blank()
+            if self.pos >= len(self.lines):
+                return result
+            lineno, ind, raw = self.lines[self.pos]
+            text = raw.strip()
+            if ind < indent or not (text == "-" or text.startswith("- ")):
+                if ind > indent:
+                    raise YamlError("unexpected indentation", lineno)
+                return result
+            if ind > indent:
+                raise YamlError("unexpected indentation", lineno)
+            item = text[1:].strip()
+            if item == "-" or item.startswith("- "):
+                raise YamlUnsupported("nested inline sequences ('- - item')", lineno)
+            if not item:
+                self.pos += 1
+                self._skip_blank()
+                if self.pos < len(self.lines) and self.lines[self.pos][1] > indent:
+                    result.append(self._block(self.lines[self.pos][1]))
+                else:
+                    result.append(None)
+                continue
+            child_indent = ind + (len(raw.lstrip(" ")) - len(raw.lstrip(" ")[1:].lstrip(" ")))
+            if self._looks_like_key(item):
+                # "- key: value" starts a mapping indented at the item column.
+                self.lines[self.pos] = (lineno, child_indent, " " * child_indent + item)
+                result.append(self._mapping(child_indent))
+            else:
+                self.pos += 1
+                result.append(self._value(item, indent, lineno))
+
+    @staticmethod
+    def _looks_like_key(text: str) -> bool:
+        if text.startswith(tuple("\"'")):
+            quote = text[0]
+            end = text.find(quote, 1)
+            return end > 0 and text[end + 1:end + 2] == ":"
+        if text.startswith(tuple("[{")):
+            return False
+        match = re.match(r"^[^#\s][^:#]*?:(\s|$)", text)
+        return bool(match)
+
+    def _split_key(self, text: str, lineno: int) -> Tuple[str, str]:
+        if text.startswith(tuple("\"'")):
+            quote = text[0]
+            end = text.find(quote, 1)
+            if end < 0 or text[end + 1:end + 2] != ":":
+                raise YamlError("malformed quoted key", lineno)
+            return text[1:end], text[end + 2:].strip()
+        match = re.match(r"^([^:#][^:]*?):(?:\s+(.*)|$)", text)
+        if not match or text.startswith(tuple("[{&*!|>%@`")):
+            raise YamlError(f"expected 'key: value', found {text[:60]!r}", lineno)
+        return match.group(1).strip(), (match.group(2) or "").strip()
+
+    def _value(self, rest: str, indent: int, lineno: int) -> Any:
+        rest = rest.strip()
+        if rest.startswith(("&", "*")):
+            raise YamlUnsupported("anchors and aliases", lineno)
+        if rest.startswith("!"):
+            tag, remainder = re.match(r"^(!<[^>]*>|!\S*)\s*(.*)$", rest).groups()
+            if tag == "!!str" and remainder and not remainder.startswith(tuple("\"'|>[{")):
+                return _strip_comment(remainder)
+            return self._value(remainder, indent, lineno)
+        if rest.startswith(tuple("|>")):
+            return self._block_scalar(rest, indent, lineno)
+        if rest.startswith(tuple("[{")):
+            return self._flow(rest, lineno)
+        if rest.startswith(tuple("\"'")):
+            return self._quoted(rest, indent, lineno)
+        rest = _strip_comment(rest)
+        if rest:
+            _check_plain_start(rest, lineno)
+        if rest == "":
+            self._skip_blank()
+            if self.pos < len(self.lines) and self.lines[self.pos][1] > indent:
+                return self._block(self.lines[self.pos][1])
+            if (self.pos < len(self.lines) and self.lines[self.pos][1] == indent
+                    and self.lines[self.pos][2].strip().startswith("- ")):
+                return self._sequence(indent)
+            return None
+        if re.search(r":(\s|$)", rest):
+            raise YamlError("mapping values are not allowed here; quote values that "
+                            "contain a colon followed by a space", lineno)
+        parts = [rest]
+        while self.pos < len(self.lines):
+            nline, nind, nraw = self.lines[self.pos]
+            ntext = nraw.strip()
+            if not ntext or nind <= indent or ntext.startswith("#"):
+                break
+            if re.search(r":(\s|$)", ntext):
+                raise YamlError("mapping values are not allowed here; quote values that "
+                                "contain a colon followed by a space", nline)
+            parts.append(_strip_comment(ntext))
+            self.pos += 1
+        joined = " ".join(parts)
+        return _typed(joined) if len(parts) == 1 else joined
+
+    def _quoted(self, rest: str, indent: int, lineno: int) -> str:
+        quote = rest[0]
+        buffer = rest
+        while True:
+            end = self._closing_quote(buffer, quote)
+            if end >= 0:
+                tail = _strip_comment(buffer[end + 1:])
+                if tail:
+                    raise YamlError(f"unexpected text after quoted scalar: {tail[:40]!r}", lineno)
+                return self._unquote(buffer[:end + 1], lineno)
+            if self.pos >= len(self.lines):
+                raise YamlError("unterminated quoted scalar", lineno)
+            buffer += "\n" + self.lines[self.pos][2].strip()
+            self.pos += 1
+
+    @staticmethod
+    def _closing_quote(text: str, quote: str) -> int:
+        i = 1
+        while i < len(text):
+            ch = text[i]
+            if quote == '"' and ch == "\\":
+                i += 2
+                continue
+            if ch == quote:
+                if quote == "'" and text[i + 1:i + 2] == "'":
+                    i += 2
+                    continue
+                return i
+            i += 1
+        return -1
+
+    @staticmethod
+    def _unquote(token: str, lineno: int) -> str:
+        quote, inner = token[0], token[1:-1]
+        lines = inner.split("\n")
+        folded = lines[0].rstrip(" ") if len(lines) > 1 else lines[0]
+        for part in lines[1:]:
+            if quote == '"' and re.search(r"(?<!\\)(?:\\\\)*\\$", folded):
+                folded = folded[:-1] + part  # escaped line break joins without a space
+            elif part == "":
+                folded += "\n"
+            else:
+                folded += ("" if folded.endswith("\n") else " ") + part
+        if quote == "'":
+            return folded.replace("''", "'")
+        return _decode_double(folded, lineno)
+
+    def _block_scalar(self, header: str, indent: int, lineno: int) -> str:
+        header = _strip_comment(header)
+        match = re.match(r"^([|>])(?:([1-9])([+-]?)|([+-])([1-9]?))?$", header)
+        if not match:
+            raise YamlError(f"invalid block scalar header {header!r}", lineno)
+        style = match.group(1)
+        digit = match.group(2) or match.group(5) or ""
+        chomp = match.group(3) or match.group(4) or ""
+        body: List[str] = []
+        block_indent = indent + int(digit) if digit else None
+        while self.pos < len(self.lines):
+            _, ind, raw = self.lines[self.pos]
+            if raw.strip() == "":
+                body.append("")
+                self.pos += 1
+                continue
+            if ind <= indent:
+                break
+            if block_indent is None:
+                block_indent = ind
+            if ind < block_indent:
+                break
+            body.append(raw[block_indent:])
+            self.pos += 1
+        while body and body[-1] == "" and chomp != "+":
+            body.pop()
+        if style == "|":
+            text = "\n".join(body)
+        else:
+            text, previous_blank = "", False
+            for line in body:
+                if line == "":
+                    text += "\n"
+                    previous_blank = True
+                elif text and not text.endswith("\n") and not previous_blank:
+                    text += " " + line
+                else:
+                    text += line
+                    previous_blank = False
+        return text if chomp == "-" else text + "\n"
+
+    def _flow(self, rest: str, lineno: int) -> Any:
+        buffer = rest if self._balanced(rest) else _strip_comment(rest)
+        while not self._balanced(buffer):
+            if self.pos >= len(self.lines):
+                raise YamlError("did not find the closing bracket of a flow collection", lineno)
+            buffer += " " + _strip_comment(self.lines[self.pos][2].strip())
+            self.pos += 1
+        value, end = self._flow_value(buffer, 0, lineno)
+        tail = _strip_comment(buffer[end:])
+        if tail:
+            raise YamlError(f"unexpected text after flow collection: {tail[:40]!r}", lineno)
+        return value
+
+    @staticmethod
+    def _balanced(text: str) -> bool:
+        depth, quote, i = 0, None, 0
+        while i < len(text):
+            ch = text[i]
+            if quote:
+                if quote == '"' and ch == "\\":
+                    i += 2
+                    continue
+                if ch == quote:
+                    quote = None
+            elif ch in "\"'":
+                quote = ch
+            elif ch in "[{":
+                depth += 1
+            elif ch in "]}":
+                depth -= 1
+                if depth == 0:
+                    return True
+            i += 1
+        return False
+
+    def _flow_value(self, text: str, i: int, lineno: int) -> Tuple[Any, int]:
+        while i < len(text) and text[i] == " ":
+            i += 1
+        if i >= len(text):
+            raise YamlError("unexpected end of flow collection", lineno)
+        ch = text[i]
+        if ch in "[{":
+            closing = "]" if ch == "[" else "}"
+            items: List[Any] = []
+            mapping: Dict[str, Any] = {}
+            i += 1
+            while True:
+                while i < len(text) and text[i] in " ":
+                    i += 1
+                if i < len(text) and text[i] == closing:
+                    return (items if ch == "[" else mapping), i + 1
+                if ch == "[":
+                    value, i = self._flow_value(text, i, lineno)
+                    items.append(value)
+                else:
+                    key, i = self._flow_value(text, i, lineno)
+                    while i < len(text) and text[i] == " ":
+                        i += 1
+                    if i < len(text) and text[i] in ",}":
+                        value = None  # "{flag}" means flag: null
+                    elif i < len(text) and text[i] == ":":
+                        value, i = self._flow_value(text, i + 1, lineno)
+                    else:
+                        raise YamlError("expected ':' in flow mapping", lineno)
+                    mapping[str(key)] = value
+                while i < len(text) and text[i] == " ":
+                    i += 1
+                if i < len(text) and text[i] == ",":
+                    i += 1
+                    continue
+                if i < len(text) and text[i] == closing:
+                    return (items if ch == "[" else mapping), i + 1
+                raise YamlError("did not find expected ',' or '" + closing + "'", lineno)
+        if ch in "\"'":
+            end = self._closing_quote(text[i:], ch)
+            if end < 0:
+                raise YamlError("unterminated quoted scalar in flow collection", lineno)
+            return self._unquote(text[i:i + end + 1], lineno), i + end + 1
+        if ch in "&*!":
+            raise YamlUnsupported("anchors, aliases, and tags inside flow collections", lineno)
+        if ch in "`@%":
+            _check_plain_start(text[i:], lineno)
+        match = re.match(r"[^,\[\]{}:]*(?::(?!\s|,|\]|\})[^,\[\]{}:]*)*", text[i:])
+        token = match.group(0) if match else ""
+        return _typed(token.strip()), i + len(token)
+
+
+def load_frontmatter(text: str) -> Tuple[Optional[Dict[str, Any]], str, str, int]:
+    """Return (data, raw_yaml, body, body_first_line). data is None without frontmatter."""
+    lines = text.split("\n")
+    if not lines or lines[0].rstrip() != "---":
+        return None, "", text, 1
+    for index in range(1, len(lines)):
+        if lines[index].rstrip() == "---":
+            raw = "\n".join(lines[1:index])
+            body = "\n".join(lines[index + 1:])
+            data = MiniYaml(raw).parse()
+            if data is None:
+                data = {}
+            if not isinstance(data, dict):
+                raise YamlError("frontmatter must be a YAML mapping of keys to values", 2)
+            return data, raw, body, index + 2
+    raise YamlError("frontmatter starts with '---' but has no closing '---' line", 1)
+
+
+def _skill_file_name(folder: Path) -> Optional[str]:
+    """Return the on-disk spelling of SKILL.md in folder (case-insensitive file systems hide it)."""
+    try:
+        names = [p.name for p in folder.iterdir() if p.is_file()]
+    except OSError:
+        return None
+    if "SKILL.md" in names:
+        return "SKILL.md"
+    return next((n for n in names if n.lower() == "skill.md"), None)
+
+
+def _nested_skill_dirs(folder: Path, depth: int = 0) -> List[Path]:
+    """Skill folders below a grouping folder; discovery stops at the first SKILL.md."""
+    if depth > 8:
+        return []
+    found: List[Path] = []
+    try:
+        children = sorted(p for p in folder.iterdir() if p.is_dir() and not p.name.startswith("."))
+    except OSError:
+        return found
+    for child in children:
+        if _skill_file_name(child):
+            found.append(child)
+        else:
+            found.extend(_nested_skill_dirs(child, depth + 1))
+    return found
+
+
+def key_line(raw: str, key: str) -> Optional[int]:
+    for offset, line in enumerate(raw.splitlines()):
+        if re.match(r"^\s*[\"']?" + re.escape(key) + r"[\"']?\s*:", line):
+            return offset + 2
+    return None
+
+
+# --------------------------------------------------------------------------
+# Validator
+# --------------------------------------------------------------------------
+
+class Validator:
+    def __init__(self, python_min: Tuple[int, int]) -> None:
+        self.findings: List[Finding] = []
+        self.python_min = python_min
+        self.counts = {"skills": 0, "agents": 0, "plugins": 0, "marketplaces": 0}
+        self._seen: Set[Path] = set()
+        self.base: Optional[Path] = None
+        self._python_checked = 0
+        self._python_unchecked = 0
+
+    # -- reporting -------------------------------------------------------
+    def _rel(self, path: Path) -> str:
+        try:
+            return str(path.resolve().relative_to(self.base)) if self.base else str(path)
+        except ValueError:
+            return str(path)
+
+    def error(self, path: Path, message: str, line: Optional[int] = None) -> None:
+        self.findings.append(Finding("ERROR", self._rel(path), message, line))
+
+    def warning(self, path: Path, message: str, line: Optional[int] = None) -> None:
+        self.findings.append(Finding("WARNING", self._rel(path), message, line))
+
+    def info(self, path: Path, message: str, line: Optional[int] = None) -> None:
+        self.findings.append(Finding("INFO", self._rel(path), message, line))
+
+    def _once(self, path: Path) -> bool:
+        resolved = path.resolve()
+        if resolved in self._seen:
+            return False
+        self._seen.add(resolved)
+        return True
+
+    def _read(self, path: Path, bom: str = "warn") -> Optional[str]:
+        try:
+            data = path.read_bytes()
+        except OSError as exc:
+            self.error(path, f"cannot read file: {exc}")
+            return None
+        if data.startswith(b"\xef\xbb\xbf"):
+            if bom == "error":
+                self.error(path, "file starts with a UTF-8 byte-order mark; save it as UTF-8 without "
+                                 "a BOM (with a BOM in plugin.json, Copilot CLI 1.0.89 ignores the "
+                                 "plugin's agents)")
+            elif bom == "warn":
+                self.warning(path, "file starts with a UTF-8 byte-order mark; current Copilot CLI "
+                                   "accepts it, but save it without a BOM for other tools")
+            data = data[3:]
+        try:
+            return data.decode("utf-8")
+        except UnicodeDecodeError as exc:
+            self.error(path, f"file is not valid UTF-8: {exc}")
+            return None
+
+    def _load_json(self, path: Path) -> Optional[Any]:
+        text = self._read(path, bom="error")
+        if text is None:
+            return None
+        try:
+            return json.loads(text)
+        except ValueError as exc:
+            self.error(path, f"invalid JSON: {exc}")
+            return None
+
+    # -- dispatch --------------------------------------------------------
+    def validate_path(self, path: Path) -> None:
+        if not path.exists():
+            self.error(path, "path does not exist")
+            return
+        if path.is_file():
+            name = path.name
+            if name == "SKILL.md" or name.lower() == "skill.md":
+                self.validate_skill_dir(path.parent)
+            elif name.endswith(".agent.md"):
+                self.validate_agent(path)
+            elif name == "plugin.json":
+                self.validate_plugin(path.parent)
+            elif name == "marketplace.json":
+                self.validate_marketplace(path)
+            else:
+                self.error(path, "unrecognized file; expected SKILL.md, *.agent.md, "
+                                 "plugin.json, or marketplace.json")
+            return
+        before = len(self.findings), dict(self.counts)
+        if (path / "plugin.json").is_file():
+            self.validate_plugin(path)
+        market = path / ".github" / "plugin" / "marketplace.json"
+        if market.is_file():
+            self.validate_marketplace(market)
+        if _skill_file_name(path):
+            self.validate_skill_dir(path)
+        for agents in (path / ".github" / "agents",):
+            if agents.is_dir():
+                self.validate_agents_dir(agents, require_suffix=True)
+        for skills in (path / ".github" / "skills", path / ".agents" / "skills",
+                       path / ".claude" / "skills"):
+            if skills.is_dir():
+                self.validate_skills_dir(skills)
+        if path.name == "skills" and not (path / "SKILL.md").exists():
+            self.validate_skills_dir(path)
+        if path.name == "agents":
+            self.validate_agents_dir(path, require_suffix=True)
+        if (len(self.findings), self.counts) == before:
+            self.warning(path, "no Copilot agents, skills, plugin, or marketplace found here")
+
+    # -- skills ----------------------------------------------------------
+    def validate_skills_dir(self, skills: Path) -> None:
+        names: Dict[str, Path] = {}
+        for child in sorted(p for p in skills.iterdir() if p.is_dir()):
+            if _skill_file_name(child):
+                found = [(child, False)]
+            else:
+                found = [(nested, True) for nested in _nested_skill_dirs(child)]
+            for folder, nested in found:
+                if nested:
+                    self.warning(folder / "SKILL.md", "skill is nested in a grouping folder; Copilot "
+                                 "CLI 1.0.88+ loads it, but the Agent Plugins specification and other "
+                                 f"surfaces look only at {skills.name}/<name>/SKILL.md")
+                name = self.validate_skill_dir(folder)
+                if name:
+                    if name in names:
+                        self.error(folder / "SKILL.md", f"duplicate skill name {name!r} "
+                                   f"(also in {self._rel(names[name])})")
+                    names[name] = folder
+
+    def validate_skill_dir(self, folder: Path) -> Optional[str]:
+        skill = folder / "SKILL.md"
+        if not self._once(folder):
+            return None
+        actual = _skill_file_name(folder)
+        if actual != "SKILL.md":
+            if actual:
+                self.error(folder / actual, "rename to SKILL.md; the specification and "
+                                            "Agent Plugins discovery require that exact name")
+            else:
+                self.error(folder, "missing SKILL.md")
+            return None
+        self.counts["skills"] += 1
+        text = self._read(skill)
+        if text is None:
+            return None
+        try:
+            data, raw, body, body_line = load_frontmatter(text)
+        except YamlUnsupported as exc:
+            self.warning(skill, f"frontmatter uses {exc}, which this validator does not parse; "
+                                "other checks were skipped, so confirm loading with "
+                                "probe_copilot_cli.py", exc.line)
+            return None
+        except YamlError as exc:
+            self.error(skill, f"invalid YAML frontmatter: {exc}; Copilot fails to load this skill",
+                       exc.line)
+            return None
+        if data is None:
+            self.error(skill, "missing YAML frontmatter; the file must start with a '---' line, "
+                              "and Copilot will not load the skill", 1)
+            return None
+        name = data.get("name")
+        if not isinstance(name, str) or not name:
+            self.error(skill, "frontmatter 'name' is required and must be a string", 2)
+        else:
+            line = key_line(raw, "name")
+            if len(name) > 64:
+                self.error(skill, f"name is {len(name)} characters; the limit is 64 "
+                                  "and Copilot will not load the skill", line)
+            if not SKILL_NAME.match(name):
+                self.error(skill, f"name {name!r} must use lowercase letters, digits, and single "
+                                  "hyphens, without leading or trailing hyphens", line)
+            if name != folder.name:
+                self.error(skill, f"name {name!r} must match its directory name "
+                                  f"{folder.name!r}", line)
+        description = data.get("description")
+        line = key_line(raw, "description")
+        if not isinstance(description, str) or not description.strip():
+            self.error(skill, "frontmatter 'description' is required and must be a non-empty "
+                              "string", line or 2)
+        else:
+            if js_length(description) > 1024:
+                self.error(skill, f"description is {js_length(description)} characters as Copilot "
+                                  "counts them (UTF-16 code units); the limit is 1024 and Copilot "
+                                  "will not load the skill", line)
+            if not re.search(r"\bwhen\b", description, re.IGNORECASE):
+                self.info(skill, "description does not say when to use the skill; Copilot "
+                                 "selects skills from this text", line)
+        compatibility = data.get("compatibility")
+        if compatibility is not None and (not isinstance(compatibility, str)
+                                          or not 1 <= js_length(compatibility) <= 500):
+            self.error(skill, "compatibility must be a string of 1-500 characters",
+                       key_line(raw, "compatibility"))
+        if "license" in data and not isinstance(data["license"], str):
+            self.warning(skill, "license should be a string", key_line(raw, "license"))
+        self._check_string_map(skill, data, raw, "metadata")
+        allowed = data.get("allowed-tools")
+        if allowed is not None:
+            line = key_line(raw, "allowed-tools")
+            if not isinstance(allowed, str):
+                self.warning(skill, "allowed-tools should be a space-separated string", line)
+            if re.search(r"\b(shell|bash|powershell|execute)\b", str(allowed), re.IGNORECASE):
+                self.warning(skill, "allowed-tools pre-approves shell commands, removing the "
+                                    "confirmation step; keep it only for reviewed, trusted scripts",
+                             line)
+        for key in ("user-invocable", "disable-model-invocation"):
+            if key in data and not isinstance(data[key], bool):
+                self.error(skill, f"{key} must be true or false", key_line(raw, key))
+        if data.get("user-invocable") is False and data.get("disable-model-invocation") is True:
+            self.warning(skill, "user-invocable: false with disable-model-invocation: true "
+                                "makes the skill unusable")
+        if "argument-hint" in data and not isinstance(data["argument-hint"], str):
+            self.error(skill, "argument-hint must be a string", key_line(raw, "argument-hint"))
+        for key in sorted(set(data) - SKILL_KEYS):
+            self.warning(skill, f"unknown frontmatter field {key!r}; Copilot ignores it",
+                         key_line(raw, key))
+        self._check_body(skill, body, body_line, folder)
+        self._check_skill_files(folder)
+        return name if isinstance(name, str) else None
+
+    def _check_string_map(self, path: Path, data: Dict[str, Any], raw: str, key: str) -> None:
+        if key not in data:
+            return
+        value = data[key]
+        if not isinstance(value, dict):
+            self.warning(path, f"{key} should be a mapping of string keys to string values",
+                         key_line(raw, key))
+        elif any(not isinstance(v, str) for v in value.values()):
+            self.warning(path, f"{key} values should be strings; quote numbers and booleans",
+                         key_line(raw, key))
+
+    def _check_body(self, path: Path, body: str, body_line: int, folder: Path) -> None:
+        if not body.strip():
+            self.warning(path, "instructions body is empty")
+            return
+        line_count = body.count("\n") + 1
+        if line_count > 500:
+            self.warning(path, f"body has {line_count} lines; keep SKILL.md under 500 lines and "
+                               "move detail into referenced files")
+        in_code = False
+        for offset, line in enumerate(body.split("\n")):
+            if line.lstrip().startswith("```"):
+                in_code = not in_code
+            if in_code:
+                continue
+            for target in LINK.findall(re.sub(r"`[^`]*`", "", line)):
+                if re.match(r"^[a-z][a-z0-9+.-]*:", target, re.IGNORECASE) or target.startswith("#"):
+                    continue
+                target_path = target.split("#", 1)[0]
+                if target_path.startswith("/") or re.match(r"^[A-Za-z]:[\\/]", target_path):
+                    self.warning(path, f"link {target!r} uses an absolute local path", body_line + offset)
+                elif target_path and not (folder / target_path).exists():
+                    self.error(path, f"link target {target_path!r} does not exist relative to "
+                                     f"{self._rel(folder)}", body_line + offset)
+
+    def _check_skill_files(self, folder: Path) -> None:
+        for file in sorted(folder.rglob("*")):
+            if not file.is_file() or "__pycache__" in file.parts:
+                continue
+            if file.stat().st_size > MAX_ASSET_BYTES:
+                self.warning(file, "bundled file exceeds 5 MB")
+            if file.suffix == ".py":
+                self._check_python(file)
+
+    def _check_python(self, file: Path) -> None:
+        source = self._read(file, bom="ignore")
+        if source is None:
+            return
+        if sys.version_info[:2] < self.python_min:
+            self._python_unchecked += 1  # an older interpreter would reject valid newer syntax
+            return
+        self._python_checked += 1
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            try:
+                compile(source, str(file), "exec", dont_inherit=True)
+            except (SyntaxError, ValueError) as exc:
+                message = exc.msg if isinstance(exc, SyntaxError) else str(exc)
+                self.error(file, f"Python syntax error: {message}", getattr(exc, "lineno", None))
+                return
+            for item in caught:
+                self.warning(file, f"{item.category.__name__}: {item.message}", item.lineno)
+            if sys.version_info[:2] > self.python_min:
+                try:
+                    ast.parse(source, str(file), feature_version=self.python_min)
+                except (SyntaxError, ValueError) as exc:
+                    message = exc.msg if isinstance(exc, SyntaxError) else str(exc)
+                    self.warning(file, f"syntax newer than Python {self.python_min[0]}."
+                                       f"{self.python_min[1]}: {message} (best-effort check; "
+                                       "run under the minimum interpreter to confirm)",
+                                 getattr(exc, "lineno", None))
+
+    def finish(self) -> None:
+        """Add run-level notes; call once after all paths were validated."""
+        running = "{}.{}".format(*sys.version_info[:2])
+        floor = "{}.{}".format(*self.python_min)
+        if self._python_unchecked:
+            self.findings.append(Finding(
+                "INFO", "(run)", f"{self._python_unchecked} Python file(s) were not syntax-checked: "
+                f"Python {running} is older than --python-min {floor}"))
+        if self._python_checked and sys.version_info[:2] > self.python_min:
+            self.findings.append(Finding(
+                "INFO", "(run)", f"Python syntax was checked with Python {running}; checks for the "
+                f"{floor} floor are best-effort (for example, nested same-quote f-strings), so also "
+                f"run this validator under Python {floor}"))
+
+    # -- agents ----------------------------------------------------------
+    def validate_agents_dir(self, agents: Path, require_suffix: bool) -> None:
+        ids: Dict[str, Path] = {}
+        for file in sorted(p for p in agents.iterdir() if p.is_file() and p.suffix == ".md"):
+            if not file.name.endswith(".agent.md"):
+                if require_suffix:
+                    self.warning(file, "agent files should end in .agent.md; other surfaces "
+                                       "may not load plain .md files from this directory")
+                else:
+                    continue
+            agent_id = self.validate_agent(file)
+            if agent_id:
+                if agent_id in ids:
+                    self.error(file, f"duplicate agent ID {agent_id!r} "
+                                     f"(also {self._rel(ids[agent_id])})")
+                ids[agent_id] = file
+
+    def validate_agent(self, file: Path) -> Optional[str]:
+        if not self._once(file):
+            return None
+        self.counts["agents"] += 1
+        stem = file.name[:-len(".agent.md")] if file.name.endswith(".agent.md") else file.stem
+        if not AGENT_FILE_CHARS.match(stem):
+            self.error(file, f"agent file name {file.name!r} may contain only letters, digits, "
+                             "'.', '-', and '_'; the agent ID comes from the file name")
+        elif not AGENT_FILE_STYLE.match(stem):
+            self.warning(file, f"use a lowercase, hyphenated file name such as "
+                               f"{stem.lower().replace('_', '-')!r}.agent.md")
+        text = self._read(file)
+        if text is None:
+            return stem
+        try:
+            data, raw, body, body_line = load_frontmatter(text)
+        except YamlUnsupported as exc:
+            self.warning(file, f"frontmatter uses {exc}, which this validator does not parse; "
+                               "other checks were skipped, so confirm loading with "
+                               "probe_copilot_cli.py", exc.line)
+            return stem
+        except YamlError as exc:
+            self.error(file, f"invalid YAML frontmatter: {exc}; Copilot skips this agent", exc.line)
+            return stem
+        if data is None:
+            self.error(file, "missing YAML frontmatter; Copilot skips agents without a "
+                             "frontmatter 'description'", 1)
+            return stem
+        description = data.get("description")
+        if not isinstance(description, str) or not description.strip():
+            self.error(file, "frontmatter 'description' is required; Copilot skips agents "
+                             "without it", key_line(raw, "description") or 2)
+        name = data.get("name")
+        if name is not None:
+            if not isinstance(name, str):
+                self.error(file, "name must be a string", key_line(raw, "name"))
+            elif name != stem:
+                self.info(file, f"name {name!r} is a display name; the agent ID is {stem!r} "
+                                "(from the file name)", key_line(raw, "name"))
+        self._check_tools(file, data, raw)
+        model = data.get("model")
+        if model is not None and not (isinstance(model, str) or
+                                      (isinstance(model, list) and all(isinstance(m, str) for m in model))):
+            self.error(file, "model must be a string or a list of strings", key_line(raw, "model"))
+        target = data.get("target")
+        if target is not None:
+            if target not in ("vscode", "github-copilot"):
+                self.error(file, "target must be 'vscode' or 'github-copilot'", key_line(raw, "target"))
+            else:
+                self.warning(file, f"target {target!r} hides the agent from other surfaces; omit "
+                                   "it for a cross-surface agent", key_line(raw, "target"))
+        if "infer" in data:
+            self.warning(file, "'infer' is retired; use disable-model-invocation and "
+                               "user-invocable", key_line(raw, "infer"))
+        for key in AGENT_BOOL_KEYS:
+            if key in data and not isinstance(data[key], bool):
+                self.error(file, f"{key} must be true or false", key_line(raw, key))
+        if data.get("user-invocable") is False and data.get("disable-model-invocation") is True:
+            self.warning(file, "user-invocable: false with disable-model-invocation: true makes "
+                               "the agent unusable")
+        effort = data.get("reasoning-effort")
+        if effort is not None and (not isinstance(effort, str) or effort not in REASONING_EFFORTS):
+            self.warning(file, "reasoning-effort should be one of " + ", ".join(sorted(REASONING_EFFORTS)),
+                         key_line(raw, "reasoning-effort"))
+        if "model-policy" in data and data["model-policy"] != "required":
+            self.warning(file, "model-policy is documented only with the value 'required'",
+                         key_line(raw, "model-policy"))
+        if "argument-hint" in data and not isinstance(data["argument-hint"], str):
+            self.error(file, "argument-hint must be a string", key_line(raw, "argument-hint"))
+        agents = data.get("agents")
+        if agents is not None and not (isinstance(agents, list) and all(isinstance(a, str) for a in agents)):
+            self.error(file, "agents must be a list of agent names", key_line(raw, "agents"))
+        self._check_handoffs(file, data, raw)
+        self._check_mcp_servers(file, data, raw)
+        self._check_string_map(file, data, raw, "metadata")
+        for key in sorted(set(data) - AGENT_KEYS):
+            self.warning(file, f"unknown frontmatter field {key!r}; Copilot CLI warns and other "
+                               "surfaces ignore it", key_line(raw, key))
+        if not body.strip():
+            self.warning(file, "agent instructions body is empty")
+        elif js_length(body) > AGENT_BODY_LIMIT:
+            self.error(file, f"instructions body is {js_length(body)} characters; Copilot cloud "
+                             f"agent accepts at most {AGENT_BODY_LIMIT}", body_line)
+        return stem
+
+    def _check_tools(self, file: Path, data: Dict[str, Any], raw: str) -> None:
+        if "tools" not in data:
+            return
+        tools = data["tools"]
+        line = key_line(raw, "tools")
+        if isinstance(tools, str):
+            tools = [t.strip() for t in tools.split(",") if t.strip()]
+        if not isinstance(tools, list) or not all(isinstance(t, str) for t in tools):
+            self.error(file, "tools must be a list of strings or a comma-separated string", line)
+            return
+        if not tools:
+            self.info(file, "tools is empty, so the agent has no tools", line)
+            return
+        lowered = {t.lower() for t in tools}
+        for tool in tools:
+            low = tool.lower()
+            if tool == "*" or low in TOOL_ALIASES or low in TOOL_COMPAT:
+                continue
+            if NAMESPACED_TOOL.match(tool):
+                continue
+            self.warning(file, f"tool {tool!r} is not a documented cross-surface alias; "
+                               "surfaces that do not define it ignore it", line)
+        if "search" in lowered and not {"grep", "glob"} & lowered:
+            self.warning(file, "Copilot CLI (checked 1.0.86 and 1.0.89) grants no file-search "
+                               "tools for 'search' alone; also list its documented aliases "
+                               "'Grep' and 'Glob'", line)
+        if "*" in tools and len(tools) > 1:
+            self.info(file, "'*' already grants every tool; the other entries are redundant", line)
+
+    def _check_handoffs(self, file: Path, data: Dict[str, Any], raw: str) -> None:
+        if "handoffs" not in data:
+            return
+        handoffs = data["handoffs"]
+        line = key_line(raw, "handoffs")
+        if not isinstance(handoffs, list):
+            self.error(file, "handoffs must be a list of mappings", line)
+            return
+        for index, item in enumerate(handoffs):
+            if not isinstance(item, dict) or not isinstance(item.get("label"), str) \
+                    or not isinstance(item.get("agent"), str):
+                self.error(file, f"handoffs[{index}] needs string 'label' and 'agent'", line)
+            elif "send" in item and not isinstance(item["send"], bool):
+                self.error(file, f"handoffs[{index}].send must be true or false", line)
+        self.info(file, "handoffs are used by VS Code and IDEs; Copilot cloud agent ignores them",
+                  line)
+
+    def _check_mcp_servers(self, file: Path, data: Dict[str, Any], raw: str) -> None:
+        if "mcp-servers" not in data:
+            return
+        servers = data["mcp-servers"]
+        line = key_line(raw, "mcp-servers")
+        if not isinstance(servers, dict):
+            self.error(file, "mcp-servers must be a mapping of server names to configurations", line)
+            return
+        self.info(file, "mcp-servers in agent frontmatter is not used by VS Code and other IDEs",
+                  line)
+        for server, config in servers.items():
+            if not isinstance(config, dict):
+                self.error(file, f"mcp-servers.{server} must be a mapping", line)
+                continue
+            headers = config.get("headers") or {}
+            env = config.get("env") or {}
+            if not isinstance(headers, dict) or not isinstance(env, dict):
+                self.error(file, f"mcp-servers.{server} headers and env must be mappings", line)
+                continue
+            for header in headers:
+                if str(header).lower() in CREDENTIAL_HEADERS:
+                    self.error(file, f"mcp-servers.{server} header {header!r} carries credentials; "
+                                     "configure secrets outside committed files", line)
+            for env_key, env_value in env.items():
+                if re.search(r"(token|secret|password|api[_-]?key)", str(env_key), re.IGNORECASE) \
+                        and isinstance(env_value, str) and env_value and "$" not in env_value:
+                    self.error(file, f"mcp-servers.{server} env {env_key!r} looks like a literal "
+                                     "secret; reference an environment variable instead", line)
+
+    # -- plugins ---------------------------------------------------------
+    def validate_plugin(self, root: Path) -> Optional[Dict[str, Any]]:
+        manifest = root / "plugin.json"
+        if not self._once(manifest):
+            return None
+        self.counts["plugins"] += 1
+        data = self._load_json(manifest)
+        if not isinstance(data, dict):
+            if data is not None:
+                self.error(manifest, "plugin.json must contain a JSON object")
+            return None
+        schema = data.get("$schema")
+        agent_plugins = schema == AP1_SCHEMA
+        if agent_plugins:
+            self._check_ap1_manifest(manifest, data)
+            skills_dirs = [root / "skills"]
+            agents_dirs = [root / "com.github.copilot" / "agents"]
+            legacy_agents = root / "agents"
+            if legacy_agents.is_dir() and any(legacy_agents.glob("*.md")):
+                self.error(legacy_agents, "Agent Plugins 1.0 manifests load agents only from "
+                                          "com.github.copilot/agents/; these files are ignored")
+            for name in ("commands", "rules", "hooks", "hooks.json", "lsp.json"):
+                if (root / name).exists():
+                    self.warning(root / name, "Agent Plugins 1.0 reads this component only under "
+                                              "com.github.copilot/; it is ignored at the root")
+            if (root / ".mcp.json").exists():
+                self.warning(root / ".mcp.json", "Agent Plugins 1.0 uses a root mcp.json with its "
+                                                 "own $schema; .mcp.json is ignored")
+            if (root / "SKILL.md").exists():
+                self.warning(root / "SKILL.md", "Agent Plugins 1.0 has no root SKILL.md fallback; "
+                                                "put skills under skills/<name>/SKILL.md")
+            if (root / "mcp.json").is_file():
+                self._check_ap1_mcp(root / "mcp.json")
+        else:
+            if schema is not None:
+                self.warning(manifest, f"unrecognized $schema {schema!r}; Copilot treated such "
+                                       "manifests as legacy. Use " + AP1_SCHEMA)
+            self._check_legacy_manifest(manifest, data)
+            skills_dirs = self._legacy_dirs(root, data.get("skills", "skills/"))
+            agents_dirs = self._legacy_dirs(root, data.get("agents", "agents/"))
+            namespaced = root / "com.github.copilot" / "agents"
+            if namespaced.is_dir() and any(namespaced.glob("*.md")):
+                self.warning(namespaced, "legacy manifests load agents from agents/ (or the "
+                                         "'agents' field), not com.github.copilot/agents/; add the "
+                                         "Agent Plugins 1.0 $schema or move these files")
+        for skills in skills_dirs:
+            if skills.is_dir():
+                self.validate_skills_dir(skills)
+        for agents in agents_dirs:
+            if agents.is_dir():
+                self.validate_agents_dir(agents, require_suffix=True)
+        return data
+
+    def _legacy_dirs(self, root: Path, value: Any) -> List[Path]:
+        values = value if isinstance(value, list) else [value]
+        return [root / str(v) for v in values if isinstance(v, str)]
+
+    def _check_ap1_manifest(self, manifest: Path, data: Dict[str, Any]) -> None:
+        for key in sorted(set(data) - AP1_KEYS):
+            self.error(manifest, f"field {key!r} is not allowed by the closed Agent Plugins 1.0 "
+                                 "schema; Copilot ignores it (components use fixed locations)")
+        name = data.get("name")
+        if not isinstance(name, str) or not name:
+            self.error(manifest, "'name' is required")
+        elif len(name) > 64 or not AP1_PLUGIN_NAME.match(name):
+            self.error(manifest, f"name {name!r} must be 1-64 lowercase letters, digits, '-' or '.', "
+                                 "start and end alphanumeric, with no '--' or '..'")
+        for key in ("version", "description", "homepage", "repository", "license"):
+            if key in data and not isinstance(data[key], str):
+                self.error(manifest, f"{key} must be a string")
+        author = data.get("author")
+        if author is not None:
+            if not isinstance(author, dict) or set(author) - {"name", "email", "url"} or \
+                    any(not isinstance(v, str) for v in author.values()):
+                self.error(manifest, "author may contain only string name, email, and url")
+        keywords = data.get("keywords")
+        if keywords is not None and not (isinstance(keywords, list) and
+                                         all(isinstance(k, str) for k in keywords)):
+            self.error(manifest, "keywords must be a list of strings")
+        extensions = data.get("extensions")
+        if extensions is not None and not (isinstance(extensions, dict) and
+                                           all(isinstance(v, dict) for v in extensions.values())):
+            self.error(manifest, "extensions must map namespaces to objects")
+
+    def _check_legacy_manifest(self, manifest: Path, data: Dict[str, Any]) -> None:
+        name = data.get("name")
+        if not isinstance(name, str) or len(name) > 64 or not LEGACY_PLUGIN_NAME.match(name):
+            self.error(manifest, "'name' is required: 1-64 lowercase letters, digits, and hyphens")
+        for key in sorted(set(data) - LEGACY_KEYS - {"$schema"}):
+            self.warning(manifest, f"unknown plugin.json field {key!r}")
+
+    def _check_ap1_mcp(self, path: Path) -> None:
+        data = self._load_json(path)
+        if data is None:
+            return
+        if not isinstance(data, dict) or data.get("$schema") != AP1_MCP_SCHEMA or \
+                not isinstance(data.get("mcpServers"), dict) or set(data) - {"$schema", "mcpServers"}:
+            self.error(path, "mcp.json must contain only $schema (" + AP1_MCP_SCHEMA + ") and an "
+                             "mcpServers object")
+            return
+        for name, server in data["mcpServers"].items():
+            kind = server.get("type") if isinstance(server, dict) else None
+            if kind not in ("stdio", "streamable-http", "sse"):
+                self.error(path, f"mcpServers.{name}.type must be stdio, streamable-http, or sse")
+                continue
+            if kind == "stdio":
+                command = server.get("command")
+                if not isinstance(command, str) or not command or \
+                        not (command.startswith("./") or "/" not in command and "\\" not in command):
+                    self.error(path, f"mcpServers.{name}.command must be a bare executable name or "
+                                     "a plugin-relative path starting with './'")
+            else:
+                url = server.get("url")
+                if not isinstance(url, str) or not re.match(r"^https://|^http://(localhost|127\.|\[::1\])", url):
+                    self.error(path, f"mcpServers.{name}.url must use HTTPS (HTTP only for loopback)")
+                headers = server.get("headers") or {}
+                if not isinstance(headers, dict):
+                    self.error(path, f"mcpServers.{name}.headers must be a mapping")
+                    continue
+                for header in headers:
+                    if str(header).lower() in CREDENTIAL_HEADERS:
+                        self.error(path, f"mcpServers.{name} header {header!r} must not carry "
+                                         "credentials in package files")
+
+    # -- marketplaces ----------------------------------------------------
+    def validate_marketplace(self, path: Path) -> None:
+        if not self._once(path):
+            return
+        self.counts["marketplaces"] += 1
+        root = path.parent.parent.parent if (path.parent.name == "plugin" and
+                                             path.parent.parent.name == ".github") else path.parent
+        data = self._load_json(path)
+        if not isinstance(data, dict):
+            if data is not None:
+                self.error(path, "marketplace.json must contain a JSON object")
+            return
+        name = data.get("name")
+        if not isinstance(name, str) or not MARKET_NAME.match(name):
+            self.error(path, "marketplace 'name' is required: letters, digits, hyphens, and dots")
+        elif name != name.lower():
+            self.warning(path, "use a lowercase marketplace name; users type it in "
+                               "'plugin@marketplace'")
+        owner = data.get("owner")
+        if not isinstance(owner, dict) or not isinstance(owner.get("name"), str):
+            self.warning(path, "owner.name should identify the marketplace owner")
+        plugins = data.get("plugins")
+        if not isinstance(plugins, list) or not plugins:
+            self.error(path, "'plugins' must be a non-empty list")
+            return
+        seen: Set[str] = set()
+        for index, entry in enumerate(plugins):
+            label = f"plugins[{index}]"
+            if not isinstance(entry, dict):
+                self.error(path, f"{label} must be an object")
+                continue
+            entry_name = entry.get("name")
+            if not isinstance(entry_name, str) or not MARKET_NAME.match(entry_name):
+                self.error(path, f"{label}.name is required: letters, digits, hyphens, and dots")
+            elif entry_name in seen:
+                self.error(path, f"duplicate plugin name {entry_name!r}")
+            else:
+                seen.add(entry_name)
+            source = entry.get("source")
+            if source is None:
+                self.error(path, f"{label}.source is required")
+                continue
+            if not isinstance(source, str):
+                self.info(path, f"{label}.source is a remote source; it was not validated locally")
+                continue
+            plugin_root = (root / source).resolve()
+            if not plugin_root.is_dir():
+                self.error(path, f"{label}.source {source!r} does not exist relative to "
+                                 f"{self._rel(root)}")
+                continue
+            manifest = plugin_root / "plugin.json"
+            if not manifest.is_file():
+                self.warning(path, f"{label}.source {source!r} has no root plugin.json")
+                continue
+            plugin = self.validate_plugin(plugin_root)
+            if plugin is None:
+                plugin = self._load_json(manifest) if manifest.is_file() else None
+            if isinstance(plugin, dict):
+                if isinstance(entry_name, str) and plugin.get("name") != entry_name:
+                    self.warning(path, f"{label}.name {entry_name!r} differs from plugin.json name "
+                                       f"{plugin.get('name')!r}")
+                if "version" in entry and plugin.get("version") != entry.get("version"):
+                    self.warning(path, f"{label}.version {entry.get('version')!r} differs from "
+                                       f"plugin.json version {plugin.get('version')!r}")
+
+
+def parse_version(text: str) -> Tuple[int, int]:
+    match = re.match(r"^(\d+)\.(\d+)$", text)
+    if not match or int(match.group(1)) != 3 or int(match.group(2)) < 7:
+        raise argparse.ArgumentTypeError("use a Python 3 version of 3.7 or later, for example 3.9")
+    return int(match.group(1)), int(match.group(2))
+
+
+def main(argv: Optional[List[str]] = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    parser.add_argument("paths", nargs="+", type=Path, help="files or directories to validate")
+    parser.add_argument("--json", action="store_true", help="print findings as JSON")
+    parser.add_argument("--strict", action="store_true", help="exit 1 on warnings as well")
+    parser.add_argument("--python-min", type=parse_version, default=(3, 9),
+                        help="minimum Python version for bundled scripts (default 3.9)")
+    args = parser.parse_args(argv)
+    validator = Validator(args.python_min)
+    for path in args.paths:
+        validator.base = (path if path.is_dir() else path.parent).resolve()
+        validator.validate_path(path)
+    validator.base = None
+    validator.finish()
+    errors = sum(f.level == "ERROR" for f in validator.findings)
+    warns = sum(f.level == "WARNING" for f in validator.findings)
+    infos = sum(f.level == "INFO" for f in validator.findings)
+    if args.json:
+        print(json.dumps({"findings": [asdict(f) for f in validator.findings],
+                          "counts": validator.counts,
+                          "summary": {"errors": errors, "warnings": warns, "info": infos}},
+                         indent=2))
+    else:
+        for f in validator.findings:
+            where = f"{f.path}:{f.line}" if f.line else f.path
+            print(f"{f.level:<8}{where}  {f.message}")
+        c = validator.counts
+        print(f"Checked {c['plugins']} plugin(s), {c['marketplaces']} marketplace(s), "
+              f"{c['skills']} skill(s), {c['agents']} agent(s): "
+              f"{errors} error(s), {warns} warning(s), {infos} info.")
+    return 1 if errors or (args.strict and warns) else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,0 +1,160 @@
+# Validation record
+
+Version 2.0.0, validated 2026-12-18. Python checks ran on CPython 3.9.25, 3.10.21, 3.11.15, 3.12.15, 3.13.15, 3.14.10, and 3.15.2 (macOS arm64, via `uv`). Copilot checks ran on Copilot CLI 1.0.95, 1.0.108, and 1.0.124.
+
+The Python compatibility review and the authoring-agent tests below are from version 1.1.0, 2026-09-29 to 2026-09-30. They ran on CPython 3.9.25, 3.10.21, 3.11.15, 3.12.14, 3.13.15, 3.14.7, and 3.15.0rc2, and on Copilot CLI 1.0.86 and 1.0.89.
+
+## Changes in version 2.0.0
+
+### Renamed chapter skills
+
+The 14 chapter skills lost their `effective-python-NN-` prefix: `effective-python-05-functions` is now `functions`. Prompts and copied folders that use the old names stop matching, so the major version changed.
+
+Short names can clash. Copilot CLI 1.0.124 keeps one skill per name and prints no message:
+
+- With the plugin installed, a personal or project skill named `functions` hid the plugin's.
+- With `--plugin-dir`, a project skill hid the plugin's, and the plugin's hid a personal one.
+
+### Guidance on the shape of generated code
+
+A review on 2026-12-17 found that the 1.1.0 skills did not ask for docstrings, type hints, or a standard script layout at the point where an agent writes code. Claude Sonnet sub-agents did four coding tasks, one of them held out, with three runs for each setup: no skills (three of the tasks), the 1.1.0 skills, and edited skills.
+
+| In the code the agents wrote | No skills, or 1.1.0 | Edited skills |
+|---|---|---|
+| Public functions with type hints | 0 of 66 | 36 of 39 |
+| Public functions with docstrings | 22 of 66 | 37 of 39 |
+| Command-line entry points declared `main() -> int` | 0 of 12 | 6 of 6 |
+| Outputs that keep records in a `NamedTuple` or dataclass | 1 of 21 | 8 of 12 |
+
+All 33 outputs passed the hidden tests on Python 3.9 and 3.15.2. Three edits were kept:
+
+- **Chapter skills:** a new step 4 in each workflow, on the shape of added code.
+- **Authoring skill and agent:** a contract for helper scripts, with a script template in the reference.
+- **Authoring skill:** a sentence on what a skill body contains. Its benefit is the least certain. The review's verifier could not tie the better score to a visible change; a later reading found three. All three edited runs put the command in the numbered steps, gave a default directory, and said what to do after exit status 2. None of the three 1.1.0 runs did any of these.
+
+The edits ask for most of what the table counts. The numbers show that agents follow them, not that people find the code more readable. On one task, the edited skills also had a rewrite of Item 31 that was dropped afterwards, so two of the eight outputs with named records may not be due to the kept edits.
+
+The script template changed after those runs. The tested version crashed with `TypeError` when a commit subject contained a form feed or U+2028. It now splits git's output on NUL and decodes it as UTF-8. It ran correctly on Python 3.9 and 3.15.2 with those subjects, an empty subject, invalid UTF-8, an empty range, and a bad revision.
+
+### Second round of wording tests
+
+The same review proposed six more wording changes without testing them. On 2026-12-18, Claude Sonnet sub-agents tested five of them on the review's four tasks and on two new, held-out ones: speed up and clean up a billing script, and add a skill with a link-checking helper script. There were 48 runs, then 3 with the wording that shipped. Two changes were added:
+
+| Change | Measure | Outputs that meet it without the change | With it |
+|---|---|---|---|
+| Step 4 of the chapter skills: a command-line module has a module docstring with its command line | The module docstring gives the command line | 1 of 8 | 7 of 8 |
+| `performance`: time the original code first, then report before and after on the same workload | Both were done | 2 of 8 | 8 of 8 |
+
+For these two, the measure and the pass rule were fixed before the runs and did not change. The 3 runs with the shipped wording, all on the billing task, met both measures and passed the hidden tests.
+
+Four changes were not added:
+
+| Change | Why not |
+|---|---|
+| Docstrings state arguments, return value, and exceptions | Missed the pass rule in the first tests (7 of 11 outputs against 1 of 11). In helper scripts it later passed a second test, but only under rules changed after outputs had been read, and 3 of 5 scripts then had a false statement in a docstring, against 0 of 5 without it. In chapter skills it was 4 of 5 against 3 of 5. |
+| Numbers with business meaning are named constants | Missed the pass rule on one task (3 of 5 against 1 of 5). On the held-out task all outputs did this, with and without it. |
+| Loop bodies nested deeper than three levels move to a helper function | No effect: 0 of 3 with and without it. |
+| Descriptions leave out what the skill does | Not run. The Agent Skills specification and GitHub's documentation ask for it. |
+
+As in the first round, the wording asks for what is measured. Agents follow it; whether people find the code easier to read was not tested. Code gets longer: on the billing task, the median output had 98 lines with the shipped wording and 84 without.
+
+### Probe fix
+
+Copilot CLI 1.0.124 no longer prints the agent list that the probe parsed, so the 1.1.0 probe reported no agents and exited 1. The probe now falls back to the agents offered to the model in the `task` tool, and adds the one named with `--agent` when the CLI accepts it. Agents with `disable-model-invocation: true` are not offered to the model, so probe each of them with `--agent`.
+
+The fix gave the expected result on CLI 1.0.95, 1.0.108, and 1.0.124 for a normal agent, a user-only agent, and a broken one. `tests/test_probe_copilot_cli.py` covers it with a fake CLI.
+
+## Format and coverage
+
+- `skills/authoring-copilot-agents-and-skills/scripts/validate_copilot_customizations.py --strict` checks 1 plugin, 1 marketplace, 15 skills, and 1 agent. It reports 0 errors and 0 warnings under both Python 3.9 and 3.15.2.
+- **Frontmatter.** Every `SKILL.md` frontmatter contains exactly `name` and `description`, and each name matches its folder. The agent's frontmatter has `name`, `description`, and `tools`, using documented aliases only.
+- **Item coverage.** All Items 1-125 occur in chapter-specific decision guidance, in their correct chapter; the revisions kept every item number.
+- **Size.** Each chapter skill has 822-1152 words and is well under 500 lines. The agent body has about 8,200 characters, against the cloud agent's 30,000-character limit.
+- **Contents.** Chapter skill folders contain only `SKILL.md`. The authoring skill adds `references/` and `scripts/`, and both scripts use only the standard library.
+
+## Python 3.9-3.15 compatibility review
+
+The review ran in five steps:
+
+1. **Review.** Four reviewers each covered a group of chapters (1-4, 5-8, 9-11, 12-14). For each skill, they listed every Python syntax form, standard-library API, flag, and runtime behavior it names or implies, then probed each version claim on all seven interpreters.
+2. **Adversarial verification.** Four verifiers tried to refute each finding, re-running probes for every version number in the finding and its proposed wording, and re-read the skills for anything missed. Of 59 findings, 28 were confirmed, 29 corrected, and 2 refuted as low value; both refuted facts now appear only where useful, in version notes. The verifiers added 6 findings of their own, 2 of which merged into existing edits.
+3. **Independent re-probe.** The lead re-probed every verifier-only finding on all seven interpreters: Enum formatting in 3.11, `exec` and `locals()` in 3.13, and `Popen(process_group=)` in 3.11. The same run added two findings: `bool(NotImplemented)` raises in 3.14, and `entry_points(group=)` needs 3.10.
+4. **Authoring-agent test.** The agent test below found that the 3.9 fallback `entry_points().get(...)` raises `AttributeError` from 3.12. The version notes now give a branch that works on every version.
+5. **Final independent review.** A reviewer that could not write to the repository re-probed the finished skills and found no wrong version number. It did find three text problems, each fixed and re-probed:
+   - The temporary-file fallback in `testing-and-debugging` did not work: `shutil.rmtree` silently leaves a file behind.
+   - `functions` omitted that `inspect.iscoroutinefunction` does not recognize `AsyncMock` on 3.9.
+   - `dictionaries` and `collaboration` described `X | None` annotations under `from __future__ import annotations` differently.
+
+The review produced 59 decision-bullet revisions: 11 high, 31 medium, and 17 low severity. They break down as follows:
+
+| Kind of change | Count |
+|---|---|
+| Version-sensitive pitfalls the guidance had omitted | 29 |
+| Behavior that breaks or changes in a later release | 20 |
+| Clarifications | 7 |
+| Newer features recommended without a version gate | 3 |
+
+No existing version number in the skills was wrong. Each skill also gained a "Version notes" table (37 rows in total) and a verification bullet requiring both the oldest and newest supported interpreters.
+
+Examples of what changed:
+
+- PEP 701 f-strings (3.12) compile on new interpreters but fail on 3.9-3.11.
+- Enum formatting changed in 3.11.
+- From 3.11, dataclasses reject unhashable defaults such as a non-frozen dataclass instance, which 3.9-3.10 silently share.
+- Stacking `@classmethod` on `@property` stopped working in 3.13.
+- PEP 649 annotation access (3.14) breaks metaclass field discovery.
+- `multiprocessing` defaults to `forkserver` in 3.14. This was verified in CPython source, not run on Linux.
+- PEP 765 (3.14) warns on control flow out of `finally`.
+- 3.15 adds lazy imports and makes UTF-8 the default text encoding.
+- `unittest` aliases were removed in 3.12, and `Mock` assertion typos behave differently from 3.12.
+- mypy 2.x cannot target Python 3.9.
+
+`tests/test_version_claims.py` turns 90 of these claims into regression checks, each tagged with its chapter and item. It passes on all seven interpreters. Run it again with each new Python release.
+
+## Copilot authoring agent and skill
+
+- **Baseline without the new files.** Two agents without the new guidance were asked to add a Copilot agent and skill to a copy of this plugin. Both placed the agent correctly. One declared `tools: ["read", "search", "edit", "execute"]` and stated these "work in all three products", but Copilot CLI grants no search tools for `search` alone. The other agent found that only through lengthy manual experiments. Neither left reusable checks.
+- **Same task with the new files.** A fresh agent given only the new agent and skill text did the following:
+  - listed `Grep` and `Glob` alongside `search`
+  - ran the validator under 3.9 and 3.14, with 0 errors and 0 warnings
+  - probed its agent in plugin and repository modes: correct IDs, the intended tools, instructions present in the prompt
+  - installed the plugin through the marketplace in an isolated home, and confirmed that the bare agent ID is rejected
+  - reported VS Code and the cloud agent as not verified
+- **Final review of the tooling.** The independent review also found validator and probe defects. Each was fixed, verified against Copilot CLI 1.0.89 where it concerns Copilot behavior, and covered by a test:
+  - Unquoted values starting with characters such as `` ` ``, `@`, or `-` went undetected, though Copilot drops those files.
+  - A byte-order mark in `plugin.json` was only a warning, though it drops every plugin agent.
+  - Valid YAML that Copilot accepts (tags, indentation indicators, implicit nulls, `---` with trailing spaces) produced false errors.
+  - Some wrong field types crashed the validator.
+  - The nested-skill rule was outdated for CLI 1.0.88+.
+  - The probe exited 0 when skills failed to load.
+  - The Python-floor check depended on the running interpreter.
+  - Description lengths were counted in code points instead of UTF-16 units.
+- **Tests.** `tests/` holds 44 tests and passes on all seven interpreters. The validator tests include a differential test of the built-in YAML parser against PyYAML, covering both accepted and rejected inputs; it ran and passed where PyYAML is installed.
+- **Copilot CLI observations.** These were made on CLI 1.0.86 and 1.0.89, in isolated `COPILOT_HOME` directories with the offline probe: a local stub model, no network, and no model quota.
+  - Agent loading:
+    - An Agent Plugins 1.0 plugin loads agents only from `com.github.copilot/agents/`; a root `agents/` folder and an `agents` manifest field are ignored.
+    - Plugin agents need the `<plugin>:<id>` name.
+    - Agents without `description`, or with invalid YAML or a duplicate key, are dropped without a message.
+  - With a UTF-8 byte-order mark in `plugin.json`, the plugin's skills load but none of its agents do.
+  - Skill loading: skills with over-long names or descriptions, missing frontmatter, invalid YAML, or duplicate keys do not load. 1.0.86 dropped them without a message; 1.0.89 lists them under "failed to load". Description length is counted in UTF-16 code units. Unquoted values that start with `` ` ``, `@`, `%`, or `- ` are invalid YAML. Since 1.0.88, skills inside grouping folders also load.
+  - Tool aliases: `search` alone grants no search tools, while `Grep` and `Glob` grant `grep` and `glob`.
+  - Marketplace names: names with underscores are rejected.
+
+## Plugin packaging
+
+- **Manifest.** `plugin.json` uses the Agent Plugins 1.0 schema at version 2.0.0, and `.github/plugin/marketplace.json` lists it with source `./`.
+- **Install check.** The check used Copilot CLI 1.0.124 in an isolated `COPILOT_HOME`. `plugin marketplace add` followed by `plugin install effective-python@effective-python-marketplace` reported "Installed 15 skills", and `plugin list` showed v2.0.0. The agent was available as `effective-python:copilot-agent-skill-author`, and its bare ID was rejected. The real `~/.copilot/installed-plugins` was unchanged.
+- **Earlier cleanup.** Version 1.0.0 removed the ZIP archives and the duplicate `.github/skills/` copies, which were byte-identical to `skills/`.
+
+## Limits
+
+- **Surfaces not exercised:** VS Code, the Copilot cloud agent, organization-level agents, and installation from a GitHub-hosted marketplace.
+- **No real model sessions.** The probe uses a stub model, so it proves loading, tool resolution, and prompt assembly, not that a real model selects a skill or follows its guidance. Copilot quota was unavailable during this work. The agent runs for version 2.0.0 used Claude Sonnet, not Copilot. The second round used the new skill names: in 49 of 51 runs the agent picked at least one skill that fits the task, and in 2 it read none. Whether Copilot's models choose as well is untested; the descriptions, which Copilot matches against the request, did not change.
+- **Web tools untested.** Offline mode disables web tools, so the `web` alias was not observed.
+- **One platform.** Python probes ran only on macOS arm64. Linux- and Windows-specific claims, such as the `multiprocessing` start method, rest on CPython source and documentation.
+- **Python 3.15.** The compatibility review used 3.15.0rc2. The 90 claims in `tests/test_version_claims.py` also pass on 3.15.2; the review's other 3.15 results were not repeated on the final release.
+- **CPython only.** The claims were checked on CPython only, not other implementations.
+- **YAML subset.** The validator parses the subset of YAML used in frontmatter, including tags and block-scalar indentation indicators. It reports anchors, aliases, and nested inline sequences as unchecked warnings rather than guessing.
+- **Copilot changes quickly.** Two CLI releases shipped during this work. After upgrading, re-run the probe and the tests.
+
+Compatibility references: [GitHub custom agents configuration](https://docs.github.com/en/copilot/reference/custom-agents-configuration), [GitHub CLI plugin reference](https://docs.github.com/en/copilot/reference/cli-plugin-reference), [GitHub skill documentation](https://docs.github.com/en/copilot/how-tos/copilot-on-github/customize-copilot/customize-cloud-agent/add-skills), [Agent Skills specification](https://agentskills.io/specification), and [Agent Plugins specification](https://agent-plugins.org/specification).

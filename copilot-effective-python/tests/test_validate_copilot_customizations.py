@@ -1,0 +1,482 @@
+"""Tests for the Copilot customization validator (stdlib unittest; Python 3.9+).
+
+Run from the plugin root on every supported interpreter, for example:
+    for v in 3.9 3.10 3.11 3.12 3.13 3.14 3.15; do
+        uv run --no-project --python $v python -m unittest discover -s tests
+    done
+"""
+from __future__ import annotations
+
+import contextlib
+import importlib.util
+import io
+import json
+import sys
+import tempfile
+import textwrap
+import unittest
+from pathlib import Path
+from typing import List, Optional
+
+sys.dont_write_bytecode = True  # keep __pycache__ out of the shipped skill folder
+PLUGIN_ROOT = Path(__file__).resolve().parents[1]
+SCRIPT = (PLUGIN_ROOT / "skills" / "authoring-copilot-agents-and-skills" / "scripts"
+          / "validate_copilot_customizations.py")
+_spec = importlib.util.spec_from_file_location("validate_copilot_customizations", SCRIPT)
+vcc = importlib.util.module_from_spec(_spec)
+sys.modules[_spec.name] = vcc
+_spec.loader.exec_module(vcc)
+
+AP1 = vcc.AP1_SCHEMA
+GOOD_DESCRIPTION = "Use when testing the validator against a realistic skill description."
+
+
+def write(path: Path, text: str) -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(textwrap.dedent(text).lstrip("\n"), encoding="utf-8")
+    return path
+
+
+def skill_md(name: str, description: str = GOOD_DESCRIPTION, extra: str = "",
+             body: str = "# Title\n\nInstructions.\n") -> str:
+    return f"---\nname: {name}\ndescription: \"{description}\"\n{extra}---\n\n{body}"
+
+
+def agent_md(frontmatter: str, body: str = "# Agent\n\nDo the work.\n") -> str:
+    return f"---\n{textwrap.dedent(frontmatter).strip()}\n---\n\n{body}"
+
+
+class ValidatorCase(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.root = Path(self._tmp.name)
+
+    def run_validator(self, *paths: Path, python_min=(3, 9)) -> List[vcc.Finding]:
+        validator = vcc.Validator(python_min)
+        for path in paths:
+            validator.base = (path if path.is_dir() else path.parent).resolve()
+            validator.validate_path(path)
+        self.counts = validator.counts
+        return validator.findings
+
+    def assertFinding(self, findings, level: str, fragment: str) -> None:
+        matches = [f for f in findings if f.level == level and fragment in f.message]
+        self.assertTrue(matches, f"no {level} containing {fragment!r} in:\n" +
+                        "\n".join(f"{f.level} {f.path}: {f.message}" for f in findings))
+
+    def assertNoErrors(self, findings) -> None:
+        errors = [f for f in findings if f.level == "ERROR"]
+        self.assertEqual(errors, [], "\n".join(f"{f.path}: {f.message}" for f in errors))
+
+    def make_plugin(self, manifest: Optional[dict] = None) -> Path:
+        plugin = self.root / "plugin"
+        data = manifest if manifest is not None else {"$schema": AP1, "name": "demo", "version": "1.0.0"}
+        write(plugin / "plugin.json", json.dumps(data))
+        return plugin
+
+
+class MiniYamlTests(unittest.TestCase):
+    def parse(self, text: str):
+        return vcc.MiniYaml(textwrap.dedent(text).strip("\n")).parse()
+
+    def test_scalars_lists_and_maps(self) -> None:
+        data = self.parse("""
+            name: demo
+            description: "Use when: quoted colon is fine"
+            flag: true
+            count: 3
+            empty:
+            tools: ["read", 'edit', search, github/*]  # trailing comment
+            metadata:
+              owner: platform-team
+              version: "1.0"
+            handoffs:
+              - label: Review
+                agent: reviewer
+                send: false
+              - label: Plan
+                agent: planner
+            items:
+            - one
+            - two
+            """)
+        self.assertEqual(data["description"], "Use when: quoted colon is fine")
+        self.assertIs(data["flag"], True)
+        self.assertEqual(data["count"], 3)
+        self.assertIsNone(data["empty"])
+        self.assertEqual(data["tools"], ["read", "edit", "search", "github/*"])
+        self.assertEqual(data["metadata"], {"owner": "platform-team", "version": "1.0"})
+        self.assertEqual(data["handoffs"][0], {"label": "Review", "agent": "reviewer", "send": False})
+        self.assertEqual(data["handoffs"][1]["agent"], "planner")
+        self.assertEqual(data["items"], ["one", "two"])
+
+    def test_block_and_multiline_scalars(self) -> None:
+        data = self.parse("""
+            folded: >
+              first line
+              second line
+
+              new paragraph
+            literal: |-
+              keep
+                indent
+            plain: start of a long
+              description that continues
+            dq: "tab\\there \\u00e9 \\x41"
+            sq: 'it''s'
+            """)
+        self.assertEqual(data["folded"], "first line second line\nnew paragraph\n")
+        self.assertEqual(data["literal"], "keep\n  indent")
+        self.assertEqual(data["plain"], "start of a long description that continues")
+        self.assertEqual(data["dq"], "tab\there \u00e9 A")
+        self.assertEqual(data["sq"], "it's")
+
+    def test_multiline_flow_with_comments(self) -> None:
+        data = self.parse("""
+            tools: [
+              "read",  # files
+              "execute"
+            ]
+            env: {A: "1", B: two}
+            """)
+        self.assertEqual(data["tools"], ["read", "execute"])
+        self.assertEqual(data["env"], {"A": "1", "B": "two"})
+
+    def test_valid_constructs_copilot_accepts(self) -> None:
+        data = self.parse("""
+            license: !!str MIT
+            count: !!str 3
+            meta: {owner: team, flag}
+            text: |2
+                indented two extra
+            """)
+        self.assertEqual(data["license"], "MIT")
+        self.assertEqual(data["count"], "3")
+        self.assertEqual(data["meta"], {"owner": "team", "flag": None})
+        self.assertEqual(data["text"], "  indented two extra\n")
+        with self.assertRaises(vcc.YamlUnsupported):
+            vcc.MiniYaml("base: &anchor value\ncopy: *anchor\n").parse()
+
+    def test_indicator_characters_cannot_start_values(self) -> None:
+        for value in ("`code` skill", "@team skill", "%done skill", "- item skill", ", x", "] x"):
+            with self.subTest(value=value):
+                with self.assertRaises(vcc.YamlError) as caught:
+                    vcc.MiniYaml(f"description: {value}\n").parse()
+                self.assertNotIsInstance(caught.exception, vcc.YamlUnsupported)
+        self.assertEqual(vcc.MiniYaml('description: "`code` skill"\n').parse(),
+                         {"description": "`code` skill"})
+
+    def test_errors(self) -> None:
+        cases = {
+            "unclosed": "tools: [read, edit\n",
+            "colon": "description: Use when: something happens\n",
+            "duplicate": "name: a\nname: b\n",
+            "tab": "metadata:\n\towner: x\n",
+            "indent": "name: a\n  extra: b\n",
+            "escape": 'description: "bad \\q escape"\n',
+        }
+        for label, text in cases.items():
+            with self.subTest(label):
+                with self.assertRaises(vcc.YamlError):
+                    vcc.MiniYaml(text).parse()
+
+    def test_matches_pyyaml_on_common_frontmatter(self) -> None:
+        try:
+            import yaml  # type: ignore
+        except ImportError:
+            self.skipTest("PyYAML not installed; run with `uv run --with pyyaml` to compare")
+        corpus = [
+            'name: a\ndescription: "Use when: x"\ntools: ["read", "edit"]\n',
+            "description: >\n  folded text\n  continues\nuser-invocable: false\n",
+            "metadata:\n  a: '1'\n  b: two words\nlist:\n- x\n- y: 1\n  z: 2\n",
+            "mcp-servers:\n  s:\n    type: local\n    command: run\n    args: ['--a', '--b']\n",
+            "plain: one\n  two\n  three\nn: -12\nf: 1.5\nnull_value: ~\n",
+            'handoffs:\n  - label: "Go"\n    agent: x\n    prompt: |\n      line 1\n      line 2\n',
+            "license: !!str MIT\nmeta: {owner: team, flag}\ntext: |2\n    two extra\n",
+            'description: "quoted: colon # and hash"\nempty: ""\nsq: \'it\'\'s\'\n',
+        ]
+        for text in corpus:
+            with self.subTest(text=text):
+                self.assertEqual(vcc.MiniYaml(text).parse(), yaml.safe_load(text))
+        rejected = ["description: `x`\n", "description: @x\n", "description: %x\n",
+                    "description: - x\n", "description: Use when: x\n", "tools: [a, b\n",
+                    "a: 1\na: 2\n"]
+        for text in rejected:
+            with self.subTest(rejected=text):
+                with self.assertRaises(vcc.YamlError):
+                    vcc.MiniYaml(text).parse()
+                if text != "a: 1\na: 2\n":  # PyYAML keeps the last duplicate; Copilot rejects it
+                    with self.assertRaises(yaml.YAMLError):
+                        yaml.safe_load(text)
+
+
+class SkillTests(ValidatorCase):
+    def test_valid_skill_has_no_findings(self) -> None:
+        folder = self.root / "skills" / "good-skill"
+        write(folder / "SKILL.md", skill_md("good-skill", body="See [ref](references/ref.md).\n"))
+        write(folder / "references" / "ref.md", "# Ref\n")
+        findings = self.run_validator(self.root / "skills")
+        self.assertEqual(findings, [])
+        self.assertEqual(self.counts["skills"], 1)
+
+    def test_name_rules(self) -> None:
+        cases = {
+            "mismatch": ("folder-a", "other-name", "must match its directory"),
+            "upper": ("Upper-Name", "Upper-Name", "lowercase letters"),
+            "double": ("double--hyphen", "double--hyphen", "single hyphens"),
+            "long": ("a" * 65, "a" * 65, "the limit is 64"),
+        }
+        for label, (folder, name, fragment) in cases.items():
+            with self.subTest(label):
+                path = write(self.root / label / folder / "SKILL.md", skill_md(name))
+                self.assertFinding(self.run_validator(path), "ERROR", fragment)
+
+    def test_description_rules(self) -> None:
+        long_path = write(self.root / "a" / "long-desc" / "SKILL.md", skill_md("long-desc", "x" * 1025))
+        self.assertFinding(self.run_validator(long_path), "ERROR", "the limit is 1024")
+        missing = write(self.root / "b" / "no-desc" / "SKILL.md", "---\nname: no-desc\n---\nBody\n")
+        self.assertFinding(self.run_validator(missing), "ERROR", "'description' is required")
+        colon = write(self.root / "c" / "colon" / "SKILL.md",
+                      "---\nname: colon\ndescription: Use when: tests run\n---\nBody\n")
+        self.assertFinding(self.run_validator(colon), "ERROR", "mapping values are not allowed")
+        vague = write(self.root / "d" / "vague" / "SKILL.md", skill_md("vague", "Helps with PDFs."))
+        self.assertFinding(self.run_validator(vague), "INFO", "does not say when")
+
+    def test_structure_rules(self) -> None:
+        no_fm = write(self.root / "a" / "no-fm" / "SKILL.md", "# No frontmatter\n")
+        self.assertFinding(self.run_validator(no_fm), "ERROR", "missing YAML frontmatter")
+        lower = write(self.root / "b" / "lower" / "skill.md", skill_md("lower"))
+        self.assertFinding(self.run_validator(lower.parent), "ERROR", "rename to SKILL.md")
+        write(self.root / "skills" / "group" / "inner" / "SKILL.md", skill_md("inner"))
+        write(self.root / "skills" / "group" / "bad" / "SKILL.md", skill_md("wrong-name"))
+        findings = self.run_validator(self.root / "skills")
+        self.assertFinding(findings, "WARNING", "nested in a grouping folder")
+        self.assertFinding(findings, "ERROR", "must match its directory")  # nested skills are validated
+        self.assertEqual(self.counts["skills"], 2)
+
+    def test_indicator_led_description_is_an_error(self) -> None:
+        path = write(self.root / "a" / "tick" / "SKILL.md",
+                     "---\nname: tick\ndescription: `code` skill for things\n---\nBody\n")
+        self.assertFinding(self.run_validator(path), "ERROR", "cannot start an unquoted value")
+
+    def test_trailing_space_delimiters_and_crlf(self) -> None:
+        path = write(self.root / "a" / "crlf" / "SKILL.md", "")
+        path.write_bytes(b"--- \r\nname: crlf\r\ndescription: \"Use when testing CRLF.\"\r\n---\r\nBody\r\n")
+        self.assertNoErrors(self.run_validator(path))
+
+    def test_description_length_counts_utf16_units(self) -> None:
+        emoji = "\U0001F600"  # one code point, two UTF-16 code units
+        description = "Use when " + emoji * 10 + "x" * (1015 - 9 - 10)
+        self.assertEqual(len(description), 1015)
+        path = write(self.root / "a" / "wide" / "SKILL.md", skill_md("wide", description))
+        self.assertFinding(self.run_validator(path), "ERROR", "UTF-16 code units")
+
+    def test_bom_in_markdown_warns(self) -> None:
+        path = write(self.root / "a" / "bom" / "SKILL.md", "")
+        path.write_bytes(b"\xef\xbb\xbf" + skill_md("bom").encode())
+        findings = self.run_validator(path)
+        self.assertFinding(findings, "WARNING", "byte-order mark")
+        self.assertNoErrors(findings)
+
+    def test_unsupported_yaml_is_a_warning(self) -> None:
+        path = write(self.root / "a" / "anchor" / "SKILL.md",
+                     "---\nname: &n anchor\ndescription: \"Use when anchors.\"\n---\nBody\n")
+        findings = self.run_validator(path)
+        self.assertFinding(findings, "WARNING", "does not parse")
+        self.assertNoErrors(findings)
+
+    def test_optional_fields(self) -> None:
+        extra = 'compatibility: "' + "x" * 501 + '"\nallowed-tools: shell\nflavor: mint\n'
+        path = write(self.root / "a" / "opts" / "SKILL.md", skill_md("opts", extra=extra))
+        findings = self.run_validator(path)
+        self.assertFinding(findings, "ERROR", "compatibility must be")
+        self.assertFinding(findings, "WARNING", "pre-approves shell")
+        self.assertFinding(findings, "WARNING", "unknown frontmatter field 'flavor'")
+
+    def test_links(self) -> None:
+        body = ("[missing](references/nope.md) [web](https://example.com) [anchor](#x) "
+                "`[code](not/a/link.md)`\n")
+        path = write(self.root / "a" / "links" / "SKILL.md", skill_md("links", body=body))
+        findings = self.run_validator(path)
+        errors = [f for f in findings if f.level == "ERROR"]
+        self.assertEqual(len(errors), 1, errors)
+        self.assertIn("references/nope.md", errors[0].message)
+
+    def test_python_floor_above_running_interpreter_is_not_an_error(self) -> None:
+        folder = self.root / "a" / "future"
+        write(folder / "SKILL.md", skill_md("future"))
+        write(folder / "scripts" / "tool.py", "match 1:\n    case 1:\n        pass\n")
+        validator = vcc.Validator((3, 99))
+        validator.validate_path(folder)
+        validator.finish()
+        self.assertEqual([f for f in validator.findings if f.level == "ERROR"], [])
+        self.assertTrue(any("not syntax-checked" in f.message for f in validator.findings))
+
+    def test_nul_byte_script_reports_instead_of_crashing(self) -> None:
+        folder = self.root / "a" / "nul"
+        write(folder / "SKILL.md", skill_md("nul"))
+        (folder / "scripts").mkdir()
+        (folder / "scripts" / "bad.py").write_bytes(b"x = 1\x00\n")
+        self.assertFinding(self.run_validator(folder), "ERROR", "Python syntax error")
+
+    def test_python_scripts_checked_against_minimum(self) -> None:
+        folder = self.root / "a" / "scripted"
+        write(folder / "SKILL.md", skill_md("scripted"))
+        write(folder / "scripts" / "new_syntax.py", "match 1:\n    case 1:\n        pass\n")
+        write(folder / "scripts" / "escapes.py", "PATTERN = '\\d+'\n")
+        findings = self.run_validator(folder)
+        newer = [f for f in findings if "new_syntax.py" in f.path]
+        self.assertTrue(newer and newer[0].level in ("ERROR", "WARNING"), findings)
+        self.assertTrue(any("escapes.py" in f.path and "escape" in f.message for f in findings),
+                        findings)
+
+
+class AgentTests(ValidatorCase):
+    def agent(self, frontmatter: str, body: str = "# Agent\n\nWork.\n", name: str = "demo-agent"):
+        plugin = self.make_plugin()
+        write(plugin / "com.github.copilot" / "agents" / f"{name}.agent.md", agent_md(frontmatter, body))
+        return self.run_validator(plugin)
+
+    def test_valid_agent(self) -> None:
+        findings = self.agent('description: "Reviews things."\n'
+                              'tools: ["read", "search", "Grep", "Glob", "execute"]')
+        self.assertEqual(findings, [])
+        self.assertEqual(self.counts["agents"], 1)
+
+    def test_required_description(self) -> None:
+        self.assertFinding(self.agent("name: demo-agent"), "ERROR", "'description' is required")
+
+    def test_field_rules(self) -> None:
+        findings = self.agent("description: x\ninfer: false\ntarget: everywhere\n"
+                              "user-invocable: yes\nreasoning-effort: extreme\nsparkle: 1")
+        self.assertFinding(findings, "WARNING", "'infer' is retired")
+        self.assertFinding(findings, "ERROR", "target must be")
+        self.assertFinding(findings, "ERROR", "user-invocable must be true or false")
+        self.assertFinding(findings, "WARNING", "reasoning-effort should be")
+        self.assertFinding(findings, "WARNING", "unknown frontmatter field 'sparkle'")
+        self.assertFinding(self.agent("description: x\ntarget: vscode", name="t2"),
+                           "WARNING", "hides the agent")
+
+    def test_tools(self) -> None:
+        findings = self.agent('description: x\ntools: ["read", "search", "codebase"]')
+        self.assertFinding(findings, "WARNING", "grants no file-search tools")
+        self.assertFinding(findings, "WARNING", "'codebase' is not a documented")
+        self.assertFinding(self.agent("description: x\ntools: 7", name="t2"), "ERROR",
+                           "tools must be a list")
+
+    def test_body_limit_and_file_names(self) -> None:
+        findings = self.agent("description: x", body="a" * 30001)
+        self.assertFinding(findings, "ERROR", "at most 30000")
+        plugin = self.root / "plugin"
+        write(plugin / "com.github.copilot" / "agents" / "bad name.agent.md", agent_md("description: x"))
+        write(plugin / "com.github.copilot" / "agents" / "Upper_Case.agent.md", agent_md("description: y"))
+        findings = self.run_validator(plugin)
+        self.assertFinding(findings, "ERROR", "may contain only letters")
+        self.assertFinding(findings, "WARNING", "lowercase, hyphenated")
+
+    def test_wrong_types_report_instead_of_crashing(self) -> None:
+        findings = self.agent("description: x\nreasoning-effort: [high]\nmcp-servers:\n"
+                              "  api:\n    type: local\n    env: [A, B]")
+        self.assertFinding(findings, "WARNING", "reasoning-effort should be")
+        self.assertFinding(findings, "ERROR", "headers and env must be mappings")
+
+    def test_indicator_led_agent_description(self) -> None:
+        self.assertFinding(self.agent("description: `code` agent"), "ERROR",
+                           "cannot start an unquoted value")
+
+    def test_handoffs_and_mcp(self) -> None:
+        findings = self.agent(
+            "description: x\nhandoffs:\n  - label: Go\nmcp-servers:\n  api:\n    type: http\n"
+            "    url: https://example.com\n    headers:\n      Authorization: Bearer abc\n"
+            "    env:\n      API_TOKEN: literal-secret")
+        self.assertFinding(findings, "ERROR", "handoffs[0] needs")
+        self.assertFinding(findings, "ERROR", "carries credentials")
+        self.assertFinding(findings, "ERROR", "looks like a literal secret")
+
+
+class PluginTests(ValidatorCase):
+    def test_agent_plugins_closed_schema(self) -> None:
+        plugin = self.make_plugin({"$schema": AP1, "name": "Bad_Name", "agents": "agents/"})
+        write(plugin / "agents" / "root.agent.md", agent_md("description: x"))
+        findings = self.run_validator(plugin)
+        self.assertFinding(findings, "ERROR", "field 'agents' is not allowed")
+        self.assertFinding(findings, "ERROR", "must be 1-64 lowercase")
+        self.assertFinding(findings, "ERROR", "only from com.github.copilot/agents/")
+
+    def test_bom_in_plugin_json_is_an_error(self) -> None:
+        plugin = self.make_plugin()
+        manifest = plugin / "plugin.json"
+        manifest.write_bytes(b"\xef\xbb\xbf" + manifest.read_bytes())
+        self.assertFinding(self.run_validator(plugin), "ERROR", "byte-order mark")
+
+    def test_legacy_and_unknown_schema(self) -> None:
+        plugin = self.make_plugin({"name": "legacy-demo"})
+        write(plugin / "com.github.copilot" / "agents" / "x.agent.md", agent_md("description: x"))
+        self.assertFinding(self.run_validator(plugin), "WARNING", "legacy manifests load agents")
+        other = self.root / "other"
+        write(other / "plugin.json", json.dumps({"$schema": "https://agent-plugins.org/schemas/9.9.9/plugin.schema.json",
+                                                 "name": "other"}))
+        self.assertFinding(self.run_validator(other), "WARNING", "unrecognized $schema")
+
+    def test_mcp_json(self) -> None:
+        plugin = self.make_plugin()
+        write(plugin / "mcp.json", json.dumps({"$schema": vcc.AP1_MCP_SCHEMA, "mcpServers": {
+            "s": {"type": "stdio", "command": "../escape"},
+            "h": {"type": "streamable-http", "url": "http://example.com"}}}))
+        findings = self.run_validator(plugin)
+        self.assertFinding(findings, "ERROR", "bare executable name")
+        self.assertFinding(findings, "ERROR", "must use HTTPS")
+
+
+class MarketplaceTests(ValidatorCase):
+    def test_marketplace_entries(self) -> None:
+        self.make_plugin()
+        write(self.root / ".github" / "plugin" / "marketplace.json", json.dumps({
+            "name": "Bad_Market", "owner": {"name": "Team"},
+            "plugins": [{"name": "demo-x", "source": "./plugin"},
+                        {"name": "missing-source"},
+                        {"name": "nowhere", "source": "./nope"}]}))
+        findings = self.run_validator(self.root)
+        self.assertFinding(findings, "ERROR", "marketplace 'name' is required")
+        self.assertFinding(findings, "ERROR", "plugins[1].source is required")
+        self.assertFinding(findings, "ERROR", "does not exist")
+        self.assertFinding(findings, "WARNING", "differs from plugin.json name")
+
+
+class RepositoryTests(ValidatorCase):
+    def test_repository_layout(self) -> None:
+        write(self.root / ".github" / "agents" / "helper.agent.md", agent_md("description: x"))
+        write(self.root / ".github" / "skills" / "repo-skill" / "SKILL.md", skill_md("repo-skill"))
+        findings = self.run_validator(self.root)
+        self.assertNoErrors(findings)
+        self.assertEqual((self.counts["agents"], self.counts["skills"]), (1, 1))
+
+    def test_empty_directory_warns(self) -> None:
+        self.assertFinding(self.run_validator(self.root), "WARNING", "no Copilot agents")
+
+    def test_this_plugin_is_clean(self) -> None:
+        findings = self.run_validator(PLUGIN_ROOT)
+        self.assertNoErrors(findings)
+        self.assertEqual([f for f in findings if f.level == "WARNING"], [])
+        self.assertGreaterEqual(self.counts["skills"], 15)
+        self.assertGreaterEqual(self.counts["agents"], 1)
+
+    def test_cli_rejects_unsupported_python_min(self) -> None:
+        with contextlib.redirect_stderr(io.StringIO()):
+            with self.assertRaises(SystemExit) as caught:
+                vcc.main(["--python-min", "2.7", str(self.root)])
+        self.assertEqual(caught.exception.code, 2)
+
+    def test_cli_exit_status_and_json(self) -> None:
+        folder = self.root / "bad-skill"
+        write(folder / "SKILL.md", "# missing frontmatter\n")
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            status = vcc.main(["--json", str(folder)])
+        self.assertEqual(status, 1)
+        self.assertEqual(json.loads(out.getvalue())["summary"]["errors"], 1)
+
+
+if __name__ == "__main__":
+    unittest.main()
