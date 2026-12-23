@@ -540,6 +540,17 @@ class AgentTests(ValidatorCase):
                 head, tail = example.rsplit(line, 1) if number > 3 else example.split(line, 1)
                 self.assertFinding(self.agent_findings(number, head + tail), "ERROR", "does not load the agent")
 
+    def test_references_to_secrets(self) -> None:
+        forms = ("$COPILOT_MCP_KEY", "${COPILOT_MCP_KEY}", "${COPILOT_MCP_KEY:-none}", "Bearer $COPILOT_MCP_KEY",
+                 "${{ secrets.COPILOT_MCP_KEY }}", "${{ vars.COPILOT_MCP_KEY }}", "${input:key}")
+        web = '{type: http, url: "https://x.example", tools: ["*"], headers: {Authorization: "VALUE"}}'
+        own = '{command: x, args: [], tools: ["*"], env: {API_KEY: "VALUE"}}'
+        for number, value in enumerate(forms + ("Bearer abc", "COPILOT_MCP_KEY")):  # the last two are plain text
+            servers = f"mcp-servers:\n  web: {web}\n  own: {own}".replace("VALUE", value)
+            with self.subTest(value=value):
+                errors = [f.message for f in self.agent_findings(number, servers) if f.level != "INFO"]
+                self.assertEqual(len(errors), 0 if value in forms else 2, errors)
+
     def test_handoffs_need_label_agent_and_prompt(self) -> None:
         entry = {"label": "Go", "agent": "reviewer", "prompt": "Review it."}
         for number, missing in enumerate([None, *entry]):

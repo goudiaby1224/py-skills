@@ -70,6 +70,7 @@ NAMESPACED_TOOL = re.compile(r"^[A-Za-z0-9_.-]+/(?:\*|[A-Za-z0-9_.-]+)$")
 CREDENTIAL_HEADERS = {"authorization", "proxy-authorization", "cookie", "set-cookie",
                       "api-key", "x-api-key", "x-api-token", "x-auth-token",
                       "x-access-token", "access-token"}
+SECRET_REFERENCE = "use a reference instead, for example $COPILOT_MCP_API_KEY for an Agents secret on GitHub"
 AGENT_BODY_LIMIT = 30000
 MAX_ASSET_BYTES = 5 * 1024 * 1024
 LINK = re.compile(r"\[[^\]]*\]\(([^)\s]+)(?:\s+\"[^\"]*\")?\)")
@@ -1222,15 +1223,13 @@ class Validator:
             self.error(file, f"{label} headers and env must map names to text (quote numbers); "
                              f"otherwise {NOT_LOADED}", line)
             return
-        for header in headers:
-            if str(header).lower() in CREDENTIAL_HEADERS:
-                self.error(file, f"{label} header {header!r} carries credentials; "
-                                 "configure secrets outside committed files", line)
+        for header, value in headers.items():
+            if str(header).lower() in CREDENTIAL_HEADERS and "$" not in value:
+                self.error(file, f"{label} header {header!r} carries credentials; {SECRET_REFERENCE}", line)
         for env_key, env_value in env.items():
             if re.search(r"(token|secret|password|api[_-]?key)", str(env_key), re.IGNORECASE) \
                     and env_value and "$" not in env_value:
-                self.error(file, f"{label} env {env_key!r} looks like a literal "
-                                 "secret; reference an environment variable instead", line)
+                self.error(file, f"{label} env {env_key!r} looks like a literal secret; {SECRET_REFERENCE}", line)
 
     # -- plugins ---------------------------------------------------------
     def validate_plugin(self, root: Path) -> None:
