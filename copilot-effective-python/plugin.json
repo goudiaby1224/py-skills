@@ -7,5 +7,7 @@
     "name": "Noel Goudiaby",
     "email": "goudiaby1224@gmail.com"
   },
+  "repository": "https://github.com/goudiaby1224/py-skills",
+  "license": "MIT",
   "keywords": ["python", "effective-python", "best-practices", "code-review", "refactoring", "skills", "python-3.9", "custom-agents", "copilot-customization"]
 }
