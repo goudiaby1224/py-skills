@@ -554,6 +554,11 @@ def _marketplace_root(path: Path) -> Path:
     return folder.parent if folder.name in (".plugin", ".claude-plugin") else folder
 
 
+def _repository_root(folder: Path) -> Optional[Path]:
+    """The root of the git repository that contains the folder, or None."""
+    return next((place for place in (folder, *folder.parents) if (place / ".git").exists()), None)
+
+
 def _skill_file_name(folder: Path) -> Optional[str]:
     """Return the on-disk spelling of SKILL.md in folder (case-insensitive file systems hide it)."""
     try:
@@ -828,6 +833,10 @@ class Validator:
         self._check_skill_fields(skill, data, raw)
         self._check_body(skill, body, body_line, folder)
         self._check_skill_files(folder)
+        for inner in _nested_skill_dirs(folder):
+            if inner.relative_to(folder).parts[0] not in ("assets", "references", "scripts"):
+                self.warning(inner, "this skill is inside another skill's folder, so Copilot CLI does not load "
+                                    "it; move it beside that skill")
         return name if isinstance(name, str) else None
 
     def _load_skill(self, folder: Path) -> Optional[Tuple[Dict[str, Any], str, str, int]]:
@@ -1349,6 +1358,11 @@ class Validator:
             return
         self.counts["marketplaces"] += 1
         root = _marketplace_root(path)
+        repository = _repository_root(root.resolve())
+        if repository and not any((repository / place).is_file() for place in MARKETPLACE_FILES):
+            self.warning(path, "this marketplace file is not at the root of its repository, where `copilot plugin "
+                               "marketplace add owner/repo` looks for it; move it to .github/plugin/ at the root, "
+                               "and point each source at its plugin's folder")
         data = self._load_json(path, bom="error")
         if not isinstance(data, dict):
             if data is not None:

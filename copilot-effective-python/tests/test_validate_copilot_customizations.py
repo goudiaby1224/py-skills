@@ -258,6 +258,16 @@ class SkillTests(ValidatorCase):
         self.assertFinding(findings, "ERROR", "must match its directory")  # nested skills are validated
         self.assertEqual(self.counts["skills"], 2)
 
+    def test_skill_inside_another_skill_is_reported(self) -> None:
+        outer = self.root / "skills" / "outer"
+        write(outer / "SKILL.md", skill_md("outer"))
+        write(outer / "more" / "inner" / "SKILL.md", skill_md("inner"))
+        write(outer / "assets" / "template" / "SKILL.md", skill_md("template"))  # material, not a skill
+        findings = self.run_validator(self.root / "skills")
+        self.assertEqual([(f.level, Path(f.path)) for f in findings], [("WARNING", Path("outer/more/inner"))])
+        self.assertFinding(findings, "WARNING", "inside another skill's folder")
+        self.assertEqual(self.counts["skills"], 1)
+
     def test_indicator_led_description_is_an_error(self) -> None:
         path = write(self.root / "a" / "tick" / "SKILL.md",
                      "---\nname: tick\ndescription: `code` skill for things\n---\nBody\n")
@@ -567,6 +577,18 @@ class MarketplaceTests(ValidatorCase):
                     self.assertEqual(self.run_validator(given), [])
                     self.assertEqual((self.counts["marketplaces"], self.counts["plugins"]), (1, 1))
             path.unlink()
+
+    def test_file_below_the_root_of_its_repository(self) -> None:
+        plugin = self.make_plugin()
+        market = {"name": "market", "owner": {"name": "Team"}, "plugins": [{"name": "demo", "source": "./"}]}
+        inside = write(plugin / ".github" / "plugin" / "marketplace.json", json.dumps(market))
+        self.assertEqual(self.run_validator(plugin), [])  # not in a repository, so its folder may be the root
+        (self.root / ".git").mkdir()
+        for given in (plugin, inside):
+            self.assertFinding(self.run_validator(given), "WARNING", "not at the root of its repository")
+        market["plugins"][0]["source"] = "./plugin"
+        write(self.root / "marketplace.json", json.dumps(market))
+        self.assertEqual(self.run_validator(plugin), [])  # users get the file at the root
 
     def test_only_the_file_that_the_cli_reads_is_checked(self) -> None:
         self.make_plugin()
