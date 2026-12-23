@@ -530,6 +530,17 @@ class AgentTests(ValidatorCase):
                 head, tail = example.rsplit(line, 1) if number > 3 else example.split(line, 1)
                 self.assertFinding(self.agent_findings(number, head + tail), "ERROR", "does not load the agent")
 
+    def test_handoffs_need_label_agent_and_prompt(self) -> None:
+        entry = {"label": "Go", "agent": "reviewer", "prompt": "Review it."}
+        for number, missing in enumerate([None, *entry]):
+            keys = ", ".join(f"{key}: {value}" for key, value in entry.items() if key != missing)
+            with self.subTest(missing=missing):
+                findings = self.agent_findings(number, f"handoffs:\n  - {{{keys}}}")
+                if missing is None:
+                    self.assertNoErrors(findings)
+                else:
+                    self.assertFinding(findings, "ERROR", "handoffs[0] needs")
+
     def test_handoffs_and_mcp(self) -> None:
         findings = self.agent(
             "description: x\nhandoffs:\n  - label: Go\nmcp-servers:\n  api:\n    type: http\n"

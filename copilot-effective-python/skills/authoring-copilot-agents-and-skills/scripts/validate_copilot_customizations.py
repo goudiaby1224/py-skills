@@ -1179,9 +1179,9 @@ class Validator:
             self.error(file, "handoffs must be a list of mappings", line)
             return
         for index, item in enumerate(handoffs):
-            if not isinstance(item, dict) or not isinstance(item.get("label"), str) \
-                    or not isinstance(item.get("agent"), str):
-                self.error(file, f"handoffs[{index}] needs string 'label' and 'agent'", line)
+            if not isinstance(item, dict) or not all(isinstance(item.get(key), str)
+                                                     for key in ("label", "agent", "prompt")):
+                self.error(file, f"handoffs[{index}] needs string 'label', 'agent' and 'prompt'", line)
             elif "send" in item and not isinstance(item["send"], bool):
                 self.error(file, f"handoffs[{index}].send must be true or false", line)
 
