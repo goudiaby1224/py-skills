@@ -186,6 +186,14 @@ class MiniYamlTests(unittest.TestCase):
                 with self.assertRaises(vcc.YamlError):
                     vcc.MiniYaml(text).parse()
 
+    def test_value_that_starts_on_the_next_line(self) -> None:
+        for text, value in (("[a, b]", ["a", "b"]), ('[\n    "a",\n    "b",\n  ]', ["a", "b"]), ("{a: b}", {"a": "b"}),
+                            ('"Use when: x"', "Use when: x"), ('"one\n  two"', "one two"), ("one\n  two", "one two"),
+                            ("'key': b", {"key": "b"}), ("C#: b", {"C#": "b"}), ("# why\n  a", "a")):
+            with self.subTest(text=text):  # formatters such as Prettier write long values like this
+                self.assertEqual(vcc.MiniYaml(f"key:\n  {text}\nlast: 1\n").parse(), {"key": value, "last": 1})
+                self.assertEqual(vcc.MiniYaml(f"-\n  {text}\n- 1\n").parse(), [value, 1])
+
     def test_matches_pyyaml_on_common_frontmatter(self) -> None:
         try:
             import yaml  # type: ignore
@@ -200,6 +208,8 @@ class MiniYamlTests(unittest.TestCase):
             'handoffs:\n  - label: "Go"\n    agent: x\n    prompt: |\n      line 1\n      line 2\n',
             "license: !!str MIT\nmeta: {owner: team, flag}\ntext: |2\n    two extra\n",
             'description: "quoted: colon # and hash"\nempty: ""\nsq: \'it\'\'s\'\n',
+            'description:\n  "Use when: x\n  y"\ntools:\n  [\n    "read",\n    "edit",\n  ]\nplain:\n    one\n  two\n',
+            "metadata:\n  { a: b }\nC#:\n  F#: 1\nitems:\n  -\n    [a]\n  -\n    b\n    c\n",
         ]
         for text in corpus:
             with self.subTest(text=text):

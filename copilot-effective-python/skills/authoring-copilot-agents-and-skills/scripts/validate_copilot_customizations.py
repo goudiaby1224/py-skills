@@ -260,7 +260,7 @@ class MiniYaml:
                 self.pos += 1
                 self._skip_blank()
                 if self.pos < len(self.lines) and self.lines[self.pos][1] > indent:
-                    result.append(self._block(self.lines[self.pos][1]))
+                    result.append(self._nested(indent))
                 else:
                     result.append(None)
                 continue
@@ -272,6 +272,16 @@ class MiniYaml:
             else:
                 self.pos += 1
                 result.append(self._value(item, indent, lineno))
+
+    def _nested(self, indent: int) -> Any:
+        """Read a value that starts on the line below its key or dash: a block, a scalar, or a list in brackets."""
+        lineno, child_indent, raw = self.lines[self.pos]
+        text = raw.strip()
+        is_block = text == "-" or text.startswith("- ") or self._looks_like_key(text)
+        if is_block or not text.startswith(tuple("\"'[{")) and re.search(r":(\s|$)", _strip_comment(text)):
+            return self._block(child_indent)
+        self.pos += 1
+        return self._value(text, indent, lineno)
 
     @staticmethod
     def _looks_like_key(text: str) -> bool:
@@ -317,7 +327,7 @@ class MiniYaml:
         if rest == "":
             self._skip_blank()
             if self.pos < len(self.lines) and self.lines[self.pos][1] > indent:
-                return self._block(self.lines[self.pos][1])
+                return self._nested(indent)
             if (self.pos < len(self.lines) and self.lines[self.pos][1] == indent
                     and self.lines[self.pos][2].strip().startswith("- ")):
                 return self._sequence(indent)
