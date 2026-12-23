@@ -22,9 +22,9 @@ Python 3.9 reached end of life upstream in October 2025. The skills still suppor
 ## Plugin layout
 
 ```text
+.github/plugin/marketplace.json          # at the repository root: offers the plugin below
 copilot-effective-python/
 ├── plugin.json                          # Agent Plugins 1.0 manifest (name: effective-python)
-├── .github/plugin/marketplace.json      # lets this folder or repo act as a one-plugin marketplace
 ├── com.github.copilot/agents/
 │   └── copilot-agent-skill-author.agent.md
 ├── skills/
@@ -33,7 +33,7 @@ copilot-effective-python/
 │       ├── SKILL.md
 │       ├── references/copilot-customization-reference.md
 │       └── scripts/validate_copilot_customizations.py, probe_copilot_cli.py
-├── tests/                               # stdlib unittest suites: validator, probe, script shape, and Python version claims
+├── tests/                               # stdlib unittest suites: validator, probe, script shape, marketplace entry, and Python version claims
 ├── COVERAGE.md
 └── VALIDATION.md
 ```
@@ -48,14 +48,14 @@ The names are short, so check for clashes. Copilot loads one skill per name and 
 
 ## Install the plugin (GitHub Copilot CLI)
 
-Register this folder, or the GitHub repository that holds it, as a marketplace, then install by name. Use an absolute path for a local marketplace; a relative path such as `owner/repo` can be read as a GitHub repository.
+Add the repository as a marketplace, then install the plugin by name:
 
 ```sh
-copilot plugin marketplace add /absolute/path/to/copilot-effective-python
+copilot plugin marketplace add goudiaby1224/py-skills
 copilot plugin install effective-python@effective-python-marketplace
 ```
 
-A local marketplace is loaded live from disk, so edits take effect in the next session. To try the plugin for one session without installing it, run `copilot --plugin-dir ./copilot-effective-python`. Direct path installs still work but are deprecated. See [GitHub's CLI plugin reference](https://docs.github.com/en/copilot/reference/cli-plugin-reference).
+To install from a clone instead, add the clone's root folder: `copilot plugin marketplace add /path/to/py-skills`. A local marketplace is loaded live from disk, so edits take effect in the next session. To try the plugin for one session without installing it, run `copilot --plugin-dir ./copilot-effective-python`. Direct path installs still work but are deprecated. See [GitHub's CLI plugin reference](https://docs.github.com/en/copilot/reference/cli-plugin-reference).
 
 Plugin agents are namespaced by plugin. Select the authoring agent as `effective-python:copilot-agent-skill-author`. The bare agent name fails with "No such agent".
 
@@ -88,13 +88,14 @@ Copilot selects relevant skills from their descriptions and the request; naming 
 Run these from the plugin root. The scripts and tests use only the Python standard library; the probe also needs Copilot CLI, and the test loop uses `uv` to run each interpreter. For a complete syntax check of helper scripts, also run the validator under the oldest supported Python.
 
 ```sh
-# Static checks for agents, skills, plugin.json, and marketplace.json (exit 1 on errors)
-python3 skills/authoring-copilot-agents-and-skills/scripts/validate_copilot_customizations.py --strict .
+# Static checks for agents, skills, plugin.json, and marketplace.json (exit 1 on errors).
+# ".." is the repository root, which holds marketplace.json.
+python3 skills/authoring-copilot-agents-and-skills/scripts/validate_copilot_customizations.py --strict ..
 
 # What Copilot CLI actually loads: offline, isolated COPILOT_HOME, no model quota
 python3 skills/authoring-copilot-agents-and-skills/scripts/probe_copilot_cli.py . --agent copilot-agent-skill-author
 
-# Validator and probe tests, the scripts' shape, and the skills' Python version claims, on every supported interpreter
+# Validator and probe tests, the scripts' shape, the marketplace entry, and the skills' Python version claims, on every supported interpreter
 for v in 3.9 3.10 3.11 3.12 3.13 3.14 3.15; do uv run --no-project --python $v python -B -m unittest discover -s tests; done
 ```
 
