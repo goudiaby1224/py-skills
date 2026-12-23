@@ -11,6 +11,7 @@ import contextlib
 import importlib.util
 import io
 import json
+import re
 import sys
 import tempfile
 import textwrap
@@ -22,6 +23,7 @@ sys.dont_write_bytecode = True  # keep __pycache__ out of the shipped skill fold
 PLUGIN_ROOT = Path(__file__).resolve().parents[1]
 SCRIPT = (PLUGIN_ROOT / "skills" / "authoring-copilot-agents-and-skills" / "scripts"
           / "validate_copilot_customizations.py")
+REFERENCE = SCRIPT.parents[1] / "references" / "copilot-customization-reference.md"
 _spec = importlib.util.spec_from_file_location("validate_copilot_customizations", SCRIPT)
 vcc = importlib.util.module_from_spec(_spec)
 sys.modules[_spec.name] = vcc
@@ -516,6 +518,17 @@ class AgentTests(ValidatorCase):
             with self.subTest(entry=entry):
                 findings = self.agent_findings(number, f"mcp-servers:\n  api: {entry}")
                 self.assertEqual([f for f in findings if f.level != "INFO"], [])
+
+    def test_mcp_servers_example_in_the_reference(self) -> None:
+        text = REFERENCE.read_text(encoding="utf-8")
+        example, = re.findall(r"^```yaml\n(mcp-servers:\n.*?)\n```$", text, re.DOTALL | re.MULTILINE)
+        self.assertEqual([f for f in self.agent_findings(0, example) if f.level != "INFO"], [])
+        keys = re.findall(r"^    (?!type:)\w+: .*\n?", example, re.MULTILINE)
+        self.assertEqual(len(keys), 5)  # command, args and tools; url and tools
+        for number, line in enumerate(keys, 1):
+            with self.subTest(without=line.strip()):  # the reference says that each of these keys is needed
+                head, tail = example.rsplit(line, 1) if number > 3 else example.split(line, 1)
+                self.assertFinding(self.agent_findings(number, head + tail), "ERROR", "does not load the agent")
 
     def test_handoffs_and_mcp(self) -> None:
         findings = self.agent(
