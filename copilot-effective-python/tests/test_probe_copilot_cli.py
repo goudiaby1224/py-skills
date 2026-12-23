@@ -12,6 +12,8 @@ import json
 import os
 import sys
 import tempfile
+import threading
+import time
 import unittest
 from pathlib import Path
 from typing import Any, Dict, Tuple
@@ -71,6 +73,30 @@ print("PROBE-OK")
 '''
 
 
+class AgentBodyMarkerTests(unittest.TestCase):
+    """The probe recognizes an agent's instructions by one distinctive line of its file."""
+
+    def setUp(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+
+    def write_agent(self, folder: str, body: str) -> None:
+        path = self.root / folder / "demo.agent.md"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(f'---\ndescription: "Demo."\n---\n{body}', encoding="utf-8")
+
+    def test_a_file_without_a_distinctive_line_falls_through_to_the_next_candidate(self) -> None:
+        self.write_agent("com.github.copilot/agents", "# Heading\n- a list item that is long enough to count\nshort\n")
+        self.write_agent("agents", "You are the demo agent that the fallthrough test looks for.\n")
+        marker = probe.agent_body_marker(self.root, "plugin:demo")
+        self.assertEqual(marker, "You are the demo agent that the fallthrough test looks for.")
+
+    def test_no_marker_when_no_candidate_file_has_a_distinctive_line(self) -> None:
+        self.write_agent("com.github.copilot/agents", "# Only a heading\nshort line\n")
+        self.assertIsNone(probe.agent_body_marker(self.root, "plugin:demo"))
+
+
 @unittest.skipIf(os.name == "nt", "the fake CLI needs a shebang line")
 class AgentDiscoveryTests(unittest.TestCase):
     def setUp(self) -> None:
@@ -96,6 +122,31 @@ class AgentDiscoveryTests(unittest.TestCase):
             status = probe.main([str(self.plugin), "--copilot", str(self.cli), "--json", *options])
         return status, json.loads(output.getvalue())
 
+    def test_unreadable_plugin_json_is_reported_with_exit_status_2(self) -> None:
+        manifests = {"byte-order mark": b'\xef\xbb\xbf{"name": "demo"}', "invalid JSON": b"{nope",
+                     "no name": b'{"version": "1.0.0"}'}
+        for label, content in manifests.items():
+            with self.subTest(manifest=label):
+                (self.plugin / "plugin.json").write_bytes(content)
+                errors = io.StringIO()
+                with contextlib.redirect_stderr(errors), contextlib.redirect_stdout(io.StringIO()):
+                    status = probe.main([str(self.plugin), "--copilot", str(self.cli)])
+                self.assertEqual(status, 2)
+                self.assertIn("cannot read plugin.json", errors.getvalue())
+
+    def test_copilot_given_as_a_relative_path_runs_from_any_folder(self) -> None:
+        # The probe runs the CLI from another folder, so a relative --copilot path must be resolved first.
+        output = io.StringIO()
+        previous = os.getcwd()
+        os.chdir(self.cli.parent)
+        try:
+            with mock.patch.dict(os.environ, {"FAKE_CLI_LISTS_AGENTS": ""}), contextlib.redirect_stdout(output):
+                status = probe.main([str(self.plugin), "--copilot", "./copilot", "--json"])
+        finally:
+            os.chdir(previous)
+        self.assertEqual(json.loads(output.getvalue())["agents"], ["demo:normal"])
+        self.assertEqual(status, 0)
+
     def test_reads_agents_offered_to_the_model_when_the_cli_prints_no_list(self) -> None:
         status, report = self.run_probe(cli_lists_agents=False)
         self.assertEqual(report["agents"], ["demo:normal"])
@@ -114,6 +165,26 @@ class AgentDiscoveryTests(unittest.TestCase):
                 status, report = self.run_probe("--agent", "typo", cli_lists_agents=cli_lists_agents)
                 self.assertIs(report["checks"].get("agent_discovered"), False)
                 self.assertEqual(status, 1)
+
+    def test_probe_removes_its_temporary_home_when_the_cli_rejects_the_agent(self) -> None:
+        created = []
+        real_temporary_directory = tempfile.TemporaryDirectory
+
+        def recording(*args: Any, **kwargs: Any) -> tempfile.TemporaryDirectory:
+            directory = real_temporary_directory(*args, **kwargs)
+            created.append(Path(directory.name))
+            return directory
+
+        threads_before = set(threading.enumerate())
+        with mock.patch.object(probe.tempfile, "TemporaryDirectory", side_effect=recording):
+            status, _ = self.run_probe("--agent", "typo", cli_lists_agents=False)
+        self.assertEqual(status, 1)
+        self.assertEqual(len(created), 1)
+        self.assertFalse(created[0].exists(), "the isolated COPILOT_HOME was left behind")
+        deadline = time.monotonic() + 5
+        while set(threading.enumerate()) - threads_before and time.monotonic() < deadline:
+            time.sleep(0.05)
+        self.assertEqual(set(threading.enumerate()) - threads_before, set(), "the stub server is still running")
 
     def test_prefers_the_complete_list_that_older_clis_print(self) -> None:
         status, report = self.run_probe(cli_lists_agents=True)

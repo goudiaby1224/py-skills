@@ -1,0 +1,10 @@
+.DS_Store
+__pycache__/
+*.pyc
+.claude/settings.local.json
+.superpowers/
+
+# Review evidence and working notes stay on this machine. Some of them contain local paths.
+skill-review-*/
+review-prompt-*.md
+docs/superpowers/

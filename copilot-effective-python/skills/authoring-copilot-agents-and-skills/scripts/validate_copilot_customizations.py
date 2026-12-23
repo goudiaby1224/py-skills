@@ -188,6 +188,7 @@ class MiniYaml:
             self.pos += 1
 
     def parse(self) -> Any:
+        """Parse the whole source; return its value, or None when it holds only blank lines and comments."""
         self._skip_blank()
         if self.pos >= len(self.lines):
             return None
@@ -315,7 +316,11 @@ class MiniYaml:
         if re.search(r":(\s|$)", rest):
             raise YamlError("mapping values are not allowed here; quote values that "
                             "contain a colon followed by a space", lineno)
-        parts = [rest]
+        return self._plain_scalar(rest, indent)
+
+    def _plain_scalar(self, first: str, indent: int) -> Any:
+        """Join a plain scalar's continuation lines (indented deeper than indent) onto its first line."""
+        parts = [first]
         while self.pos < len(self.lines):
             nline, nind, nraw = self.lines[self.pos]
             ntext = nraw.strip()
@@ -459,37 +464,7 @@ class MiniYaml:
             raise YamlError("unexpected end of flow collection", lineno)
         ch = text[i]
         if ch in "[{":
-            closing = "]" if ch == "[" else "}"
-            items: List[Any] = []
-            mapping: Dict[str, Any] = {}
-            i += 1
-            while True:
-                while i < len(text) and text[i] in " ":
-                    i += 1
-                if i < len(text) and text[i] == closing:
-                    return (items if ch == "[" else mapping), i + 1
-                if ch == "[":
-                    value, i = self._flow_value(text, i, lineno)
-                    items.append(value)
-                else:
-                    key, i = self._flow_value(text, i, lineno)
-                    while i < len(text) and text[i] == " ":
-                        i += 1
-                    if i < len(text) and text[i] in ",}":
-                        value = None  # "{flag}" means flag: null
-                    elif i < len(text) and text[i] == ":":
-                        value, i = self._flow_value(text, i + 1, lineno)
-                    else:
-                        raise YamlError("expected ':' in flow mapping", lineno)
-                    mapping[str(key)] = value
-                while i < len(text) and text[i] == " ":
-                    i += 1
-                if i < len(text) and text[i] == ",":
-                    i += 1
-                    continue
-                if i < len(text) and text[i] == closing:
-                    return (items if ch == "[" else mapping), i + 1
-                raise YamlError("did not find expected ',' or '" + closing + "'", lineno)
+            return self._flow_collection(text, i, lineno)
         if ch in "\"'":
             end = self._closing_quote(text[i:], ch)
             if end < 0:
@@ -502,6 +477,46 @@ class MiniYaml:
         match = re.match(r"[^,\[\]{}:]*(?::(?!\s|,|\]|\})[^,\[\]{}:]*)*", text[i:])
         token = match.group(0) if match else ""
         return _typed(token.strip()), i + len(token)
+
+    def _flow_collection(self, text: str, i: int, lineno: int) -> Tuple[Any, int]:
+        """Parse the flow sequence or mapping that opens at text[i]; return it and the index after it."""
+        ch = text[i]
+        closing = "]" if ch == "[" else "}"
+        items: List[Any] = []
+        mapping: Dict[str, Any] = {}
+        i += 1
+        while True:
+            while i < len(text) and text[i] in " ":
+                i += 1
+            if i < len(text) and text[i] == closing:
+                return (items if ch == "[" else mapping), i + 1
+            if ch == "[":
+                value, i = self._flow_value(text, i, lineno)
+                items.append(value)
+            else:
+                key, value, i = self._flow_pair(text, i, lineno)
+                mapping[key] = value
+            while i < len(text) and text[i] == " ":
+                i += 1
+            if i < len(text) and text[i] == ",":
+                i += 1
+                continue
+            if i < len(text) and text[i] == closing:
+                return (items if ch == "[" else mapping), i + 1
+            raise YamlError("did not find expected ',' or '" + closing + "'", lineno)
+
+    def _flow_pair(self, text: str, i: int, lineno: int) -> Tuple[str, Any, int]:
+        """Parse "key: value", or a bare "key", in a flow mapping; return the key, value, and next index."""
+        key, i = self._flow_value(text, i, lineno)
+        while i < len(text) and text[i] == " ":
+            i += 1
+        if i < len(text) and text[i] in ",}":
+            value = None  # "{flag}" means flag: null
+        elif i < len(text) and text[i] == ":":
+            value, i = self._flow_value(text, i + 1, lineno)
+        else:
+            raise YamlError("expected ':' in flow mapping", lineno)
+        return str(key), value, i
 
 
 def load_frontmatter(text: str) -> Tuple[Optional[Dict[str, Any]], str, str, int]:
@@ -551,6 +566,7 @@ def _nested_skill_dirs(folder: Path, depth: int = 0) -> List[Path]:
 
 
 def key_line(raw: str, key: str) -> Optional[int]:
+    """Return the file line of key in the frontmatter text raw (the opening "---" is line 1), or None."""
     for offset, line in enumerate(raw.splitlines()):
         if re.match(r"^\s*[\"']?" + re.escape(key) + r"[\"']?\s*:", line):
             return offset + 2
@@ -579,12 +595,15 @@ class Validator:
             return str(path)
 
     def error(self, path: Path, message: str, line: Optional[int] = None) -> None:
+        """Record an error about path, at line when given."""
         self.findings.append(Finding("ERROR", self._rel(path), message, line))
 
     def warning(self, path: Path, message: str, line: Optional[int] = None) -> None:
+        """Record a warning about path, at line when given."""
         self.findings.append(Finding("WARNING", self._rel(path), message, line))
 
     def info(self, path: Path, message: str, line: Optional[int] = None) -> None:
+        """Record a note about path, at line when given."""
         self.findings.append(Finding("INFO", self._rel(path), message, line))
 
     def _once(self, path: Path) -> bool:
@@ -627,6 +646,7 @@ class Validator:
 
     # -- dispatch --------------------------------------------------------
     def validate_path(self, path: Path) -> None:
+        """Check path as what it is: a customization file, a plugin, a repository, or a skills or agents folder."""
         if not path.exists():
             self.error(path, "path does not exist")
             return
@@ -668,6 +688,7 @@ class Validator:
 
     # -- skills ----------------------------------------------------------
     def validate_skills_dir(self, skills: Path) -> None:
+        """Check every skill in a skills/ folder, including skills nested in grouping folders, and duplicates."""
         names: Dict[str, Path] = {}
         for child in sorted(p for p in skills.iterdir() if p.is_dir()):
             if _skill_file_name(child):
@@ -680,16 +701,53 @@ class Validator:
                                  "CLI 1.0.88+ loads it, but the Agent Plugins specification and other "
                                  f"surfaces look only at {skills.name}/<name>/SKILL.md")
                 name = self.validate_skill_dir(folder)
+                if name and name in names:
+                    self.error(folder / "SKILL.md", f"duplicate skill name {name!r} "
+                               f"(also in {self._rel(names[name])})")
                 if name:
-                    if name in names:
-                        self.error(folder / "SKILL.md", f"duplicate skill name {name!r} "
-                                   f"(also in {self._rel(names[name])})")
                     names[name] = folder
 
+    def _parse_frontmatter(self, path: Path, text: str, invalid: str,
+                           missing: str) -> Optional[Tuple[Dict[str, Any], str, str, int]]:
+        """Return (data, raw, body, body_line), or report why the frontmatter is unusable and return None."""
+        try:
+            data, raw, body, body_line = load_frontmatter(text)
+        except YamlUnsupported as exc:
+            self.warning(path, f"frontmatter uses {exc}, which this validator does not parse; "
+                               "other checks were skipped, so confirm loading with "
+                               "probe_copilot_cli.py", exc.line)
+            return None
+        except YamlError as exc:
+            self.error(path, f"invalid YAML frontmatter: {exc}; {invalid}", exc.line)
+            return None
+        if data is None:
+            self.error(path, missing, 1)
+            return None
+        return data, raw, body, body_line
+
     def validate_skill_dir(self, folder: Path) -> Optional[str]:
-        skill = folder / "SKILL.md"
+        """Check a skill folder: SKILL.md's name, frontmatter, and body, and its bundled files.
+
+        Returns the skill's name, or None when the folder was already checked, its SKILL.md is unusable, or the
+        name is not a string.
+        """
         if not self._once(folder):
             return None
+        parsed = self._load_skill(folder)
+        if parsed is None:
+            return None
+        skill = folder / "SKILL.md"
+        data, raw, body, body_line = parsed
+        name = data.get("name")
+        self._check_skill_name(skill, name, raw, folder)
+        self._check_skill_description(skill, data.get("description"), raw)
+        self._check_skill_fields(skill, data, raw)
+        self._check_body(skill, body, body_line, folder)
+        self._check_skill_files(folder)
+        return name if isinstance(name, str) else None
+
+    def _load_skill(self, folder: Path) -> Optional[Tuple[Dict[str, Any], str, str, int]]:
+        """Read and parse the folder's SKILL.md; report why when it is unusable and return None."""
         actual = _skill_file_name(folder)
         if actual != "SKILL.md":
             if actual:
@@ -699,51 +757,44 @@ class Validator:
                 self.error(folder, "missing SKILL.md")
             return None
         self.counts["skills"] += 1
+        skill = folder / "SKILL.md"
         text = self._read(skill)
         if text is None:
             return None
-        try:
-            data, raw, body, body_line = load_frontmatter(text)
-        except YamlUnsupported as exc:
-            self.warning(skill, f"frontmatter uses {exc}, which this validator does not parse; "
-                                "other checks were skipped, so confirm loading with "
-                                "probe_copilot_cli.py", exc.line)
-            return None
-        except YamlError as exc:
-            self.error(skill, f"invalid YAML frontmatter: {exc}; Copilot fails to load this skill",
-                       exc.line)
-            return None
-        if data is None:
-            self.error(skill, "missing YAML frontmatter; the file must start with a '---' line, "
-                              "and Copilot will not load the skill", 1)
-            return None
-        name = data.get("name")
+        return self._parse_frontmatter(skill, text, "Copilot fails to load this skill",
+                                       "missing YAML frontmatter; the file must start with a '---' line, "
+                                       "and Copilot will not load the skill")
+
+    def _check_skill_name(self, skill: Path, name: Any, raw: str, folder: Path) -> None:
         if not isinstance(name, str) or not name:
             self.error(skill, "frontmatter 'name' is required and must be a string", 2)
-        else:
-            line = key_line(raw, "name")
-            if len(name) > 64:
-                self.error(skill, f"name is {len(name)} characters; the limit is 64 "
-                                  "and Copilot will not load the skill", line)
-            if not SKILL_NAME.match(name):
-                self.error(skill, f"name {name!r} must use lowercase letters, digits, and single "
-                                  "hyphens, without leading or trailing hyphens", line)
-            if name != folder.name:
-                self.error(skill, f"name {name!r} must match its directory name "
-                                  f"{folder.name!r}", line)
-        description = data.get("description")
+            return
+        line = key_line(raw, "name")
+        if len(name) > 64:
+            self.error(skill, f"name is {len(name)} characters; the limit is 64 "
+                              "and Copilot will not load the skill", line)
+        if not SKILL_NAME.match(name):
+            self.error(skill, f"name {name!r} must use lowercase letters, digits, and single "
+                              "hyphens, without leading or trailing hyphens", line)
+        if name != folder.name:
+            self.error(skill, f"name {name!r} must match its directory name "
+                              f"{folder.name!r}", line)
+
+    def _check_skill_description(self, skill: Path, description: Any, raw: str) -> None:
         line = key_line(raw, "description")
         if not isinstance(description, str) or not description.strip():
             self.error(skill, "frontmatter 'description' is required and must be a non-empty "
                               "string", line or 2)
-        else:
-            if js_length(description) > 1024:
-                self.error(skill, f"description is {js_length(description)} characters as Copilot "
-                                  "counts them (UTF-16 code units); the limit is 1024 and Copilot "
-                                  "will not load the skill", line)
-            if not re.search(r"\bwhen\b", description, re.IGNORECASE):
-                self.info(skill, "description does not say when to use the skill; Copilot "
-                                 "selects skills from this text", line)
+            return
+        if js_length(description) > 1024:
+            self.error(skill, f"description is {js_length(description)} characters as Copilot "
+                              "counts them (UTF-16 code units); the limit is 1024 and Copilot "
+                              "will not load the skill", line)
+        if not re.search(r"\bwhen\b", description, re.IGNORECASE):
+            self.info(skill, "description does not say when to use the skill; Copilot "
+                             "selects skills from this text", line)
+
+    def _check_skill_fields(self, skill: Path, data: Dict[str, Any], raw: str) -> None:
         compatibility = data.get("compatibility")
         if compatibility is not None and (not isinstance(compatibility, str)
                                           or not 1 <= js_length(compatibility) <= 500):
@@ -772,9 +823,6 @@ class Validator:
         for key in sorted(set(data) - SKILL_KEYS):
             self.warning(skill, f"unknown frontmatter field {key!r}; Copilot ignores it",
                          key_line(raw, key))
-        self._check_body(skill, body, body_line, folder)
-        self._check_skill_files(folder)
-        return name if isinstance(name, str) else None
 
     def _check_string_map(self, path: Path, data: Dict[str, Any], raw: str, key: str) -> None:
         if key not in data:
@@ -864,6 +912,7 @@ class Validator:
 
     # -- agents ----------------------------------------------------------
     def validate_agents_dir(self, agents: Path, require_suffix: bool) -> None:
+        """Check every agent file in an agents folder and report duplicate agent IDs."""
         ids: Dict[str, Path] = {}
         for file in sorted(p for p in agents.iterdir() if p.is_file() and p.suffix == ".md"):
             if not file.name.endswith(".agent.md"):
@@ -880,9 +929,35 @@ class Validator:
                 ids[agent_id] = file
 
     def validate_agent(self, file: Path) -> Optional[str]:
+        """Check a custom agent file: its name, frontmatter fields, and instructions body.
+
+        Returns the agent ID (the file name without .agent.md, or without .md for a plain .md file), or None
+        when the file was already checked.
+        """
         if not self._once(file):
             return None
         self.counts["agents"] += 1
+        stem = self._agent_id(file)
+        text = self._read(file)
+        if text is None:
+            return stem
+        parsed = self._parse_frontmatter(file, text, "Copilot skips this agent",
+                                         "missing YAML frontmatter; Copilot skips agents without a "
+                                         "frontmatter 'description'")
+        if parsed is None:
+            return stem
+        data, raw, body, body_line = parsed
+        self._check_agent_identity(file, data, raw, stem)
+        self._check_tools(file, data, raw)
+        self._check_agent_fields(file, data, raw)
+        self._check_handoffs(file, data, raw)
+        self._check_mcp_servers(file, data, raw)
+        self._check_string_map(file, data, raw, "metadata")
+        self._check_agent_rest(file, data, raw, body, body_line)
+        return stem
+
+    def _agent_id(self, file: Path) -> str:
+        """Return the agent ID from the file name, reporting names Copilot rejects or that break the style."""
         stem = file.name[:-len(".agent.md")] if file.name.endswith(".agent.md") else file.stem
         if not AGENT_FILE_CHARS.match(stem):
             self.error(file, f"agent file name {file.name!r} may contain only letters, digits, "
@@ -890,35 +965,23 @@ class Validator:
         elif not AGENT_FILE_STYLE.match(stem):
             self.warning(file, f"use a lowercase, hyphenated file name such as "
                                f"{stem.lower().replace('_', '-')!r}.agent.md")
-        text = self._read(file)
-        if text is None:
-            return stem
-        try:
-            data, raw, body, body_line = load_frontmatter(text)
-        except YamlUnsupported as exc:
-            self.warning(file, f"frontmatter uses {exc}, which this validator does not parse; "
-                               "other checks were skipped, so confirm loading with "
-                               "probe_copilot_cli.py", exc.line)
-            return stem
-        except YamlError as exc:
-            self.error(file, f"invalid YAML frontmatter: {exc}; Copilot skips this agent", exc.line)
-            return stem
-        if data is None:
-            self.error(file, "missing YAML frontmatter; Copilot skips agents without a "
-                             "frontmatter 'description'", 1)
-            return stem
+        return stem
+
+    def _check_agent_identity(self, file: Path, data: Dict[str, Any], raw: str, stem: str) -> None:
         description = data.get("description")
         if not isinstance(description, str) or not description.strip():
             self.error(file, "frontmatter 'description' is required; Copilot skips agents "
                              "without it", key_line(raw, "description") or 2)
         name = data.get("name")
-        if name is not None:
-            if not isinstance(name, str):
-                self.error(file, "name must be a string", key_line(raw, "name"))
-            elif name != stem:
-                self.info(file, f"name {name!r} is a display name; the agent ID is {stem!r} "
-                                "(from the file name)", key_line(raw, "name"))
-        self._check_tools(file, data, raw)
+        if name is None:
+            return
+        if not isinstance(name, str):
+            self.error(file, "name must be a string", key_line(raw, "name"))
+        elif name != stem:
+            self.info(file, f"name {name!r} is a display name; the agent ID is {stem!r} "
+                            "(from the file name)", key_line(raw, "name"))
+
+    def _check_agent_fields(self, file: Path, data: Dict[str, Any], raw: str) -> None:
         model = data.get("model")
         if model is not None and not (isinstance(model, str) or
                                       (isinstance(model, list) and all(isinstance(m, str) for m in model))):
@@ -951,9 +1014,8 @@ class Validator:
         agents = data.get("agents")
         if agents is not None and not (isinstance(agents, list) and all(isinstance(a, str) for a in agents)):
             self.error(file, "agents must be a list of agent names", key_line(raw, "agents"))
-        self._check_handoffs(file, data, raw)
-        self._check_mcp_servers(file, data, raw)
-        self._check_string_map(file, data, raw, "metadata")
+
+    def _check_agent_rest(self, file: Path, data: Dict[str, Any], raw: str, body: str, body_line: int) -> None:
         for key in sorted(set(data) - AGENT_KEYS):
             self.warning(file, f"unknown frontmatter field {key!r}; Copilot CLI warns and other "
                                "surfaces ignore it", key_line(raw, key))
@@ -962,7 +1024,6 @@ class Validator:
         elif js_length(body) > AGENT_BODY_LIMIT:
             self.error(file, f"instructions body is {js_length(body)} characters; Copilot cloud "
                              f"agent accepts at most {AGENT_BODY_LIMIT}", body_line)
-        return stem
 
     def _check_tools(self, file: Path, data: Dict[str, Any], raw: str) -> None:
         if "tools" not in data:
@@ -1041,6 +1102,10 @@ class Validator:
 
     # -- plugins ---------------------------------------------------------
     def validate_plugin(self, root: Path) -> Optional[Dict[str, Any]]:
+        """Check a plugin's plugin.json and the skills and agents it loads.
+
+        Returns the manifest's data, or None when it was already checked or cannot be read as a JSON object.
+        """
         manifest = root / "plugin.json"
         if not self._once(manifest):
             return None
@@ -1050,40 +1115,10 @@ class Validator:
             if data is not None:
                 self.error(manifest, "plugin.json must contain a JSON object")
             return None
-        schema = data.get("$schema")
-        agent_plugins = schema == AP1_SCHEMA
-        if agent_plugins:
-            self._check_ap1_manifest(manifest, data)
-            skills_dirs = [root / "skills"]
-            agents_dirs = [root / "com.github.copilot" / "agents"]
-            legacy_agents = root / "agents"
-            if legacy_agents.is_dir() and any(legacy_agents.glob("*.md")):
-                self.error(legacy_agents, "Agent Plugins 1.0 manifests load agents only from "
-                                          "com.github.copilot/agents/; these files are ignored")
-            for name in ("commands", "rules", "hooks", "hooks.json", "lsp.json"):
-                if (root / name).exists():
-                    self.warning(root / name, "Agent Plugins 1.0 reads this component only under "
-                                              "com.github.copilot/; it is ignored at the root")
-            if (root / ".mcp.json").exists():
-                self.warning(root / ".mcp.json", "Agent Plugins 1.0 uses a root mcp.json with its "
-                                                 "own $schema; .mcp.json is ignored")
-            if (root / "SKILL.md").exists():
-                self.warning(root / "SKILL.md", "Agent Plugins 1.0 has no root SKILL.md fallback; "
-                                                "put skills under skills/<name>/SKILL.md")
-            if (root / "mcp.json").is_file():
-                self._check_ap1_mcp(root / "mcp.json")
+        if data.get("$schema") == AP1_SCHEMA:
+            skills_dirs, agents_dirs = self._ap1_layout(root, manifest, data)
         else:
-            if schema is not None:
-                self.warning(manifest, f"unrecognized $schema {schema!r}; Copilot treated such "
-                                       "manifests as legacy. Use " + AP1_SCHEMA)
-            self._check_legacy_manifest(manifest, data)
-            skills_dirs = self._legacy_dirs(root, data.get("skills", "skills/"))
-            agents_dirs = self._legacy_dirs(root, data.get("agents", "agents/"))
-            namespaced = root / "com.github.copilot" / "agents"
-            if namespaced.is_dir() and any(namespaced.glob("*.md")):
-                self.warning(namespaced, "legacy manifests load agents from agents/ (or the "
-                                         "'agents' field), not com.github.copilot/agents/; add the "
-                                         "Agent Plugins 1.0 $schema or move these files")
+            skills_dirs, agents_dirs = self._legacy_layout(root, manifest, data)
         for skills in skills_dirs:
             if skills.is_dir():
                 self.validate_skills_dir(skills)
@@ -1091,6 +1126,42 @@ class Validator:
             if agents.is_dir():
                 self.validate_agents_dir(agents, require_suffix=True)
         return data
+
+    def _ap1_layout(self, root: Path, manifest: Path, data: Dict[str, Any]) -> Tuple[List[Path], List[Path]]:
+        """Check an Agent Plugins 1.0 plugin's manifest and layout; return its skills and agents folders."""
+        self._check_ap1_manifest(manifest, data)
+        legacy_agents = root / "agents"
+        if legacy_agents.is_dir() and any(legacy_agents.glob("*.md")):
+            self.error(legacy_agents, "Agent Plugins 1.0 manifests load agents only from "
+                                      "com.github.copilot/agents/; these files are ignored")
+        for name in ("commands", "rules", "hooks", "hooks.json", "lsp.json"):
+            if (root / name).exists():
+                self.warning(root / name, "Agent Plugins 1.0 reads this component only under "
+                                          "com.github.copilot/; it is ignored at the root")
+        if (root / ".mcp.json").exists():
+            self.warning(root / ".mcp.json", "Agent Plugins 1.0 uses a root mcp.json with its "
+                                             "own $schema; .mcp.json is ignored")
+        if (root / "SKILL.md").exists():
+            self.warning(root / "SKILL.md", "Agent Plugins 1.0 has no root SKILL.md fallback; "
+                                            "put skills under skills/<name>/SKILL.md")
+        if (root / "mcp.json").is_file():
+            self._check_ap1_mcp(root / "mcp.json")
+        return [root / "skills"], [root / "com.github.copilot" / "agents"]
+
+    def _legacy_layout(self, root: Path, manifest: Path, data: Dict[str, Any]) -> Tuple[List[Path], List[Path]]:
+        """Check a legacy plugin's manifest and layout; return its skills and agents folders."""
+        schema = data.get("$schema")
+        if schema is not None:
+            self.warning(manifest, f"unrecognized $schema {schema!r}; Copilot treated such "
+                                   "manifests as legacy. Use " + AP1_SCHEMA)
+        self._check_legacy_manifest(manifest, data)
+        namespaced = root / "com.github.copilot" / "agents"
+        if namespaced.is_dir() and any(namespaced.glob("*.md")):
+            self.warning(namespaced, "legacy manifests load agents from agents/ (or the "
+                                     "'agents' field), not com.github.copilot/agents/; add the "
+                                     "Agent Plugins 1.0 $schema or move these files")
+        return (self._legacy_dirs(root, data.get("skills", "skills/")),
+                self._legacy_dirs(root, data.get("agents", "agents/")))
 
     def _legacy_dirs(self, root: Path, value: Any) -> List[Path]:
         values = value if isinstance(value, list) else [value]
@@ -1145,26 +1216,33 @@ class Validator:
                 self.error(path, f"mcpServers.{name}.type must be stdio, streamable-http, or sse")
                 continue
             if kind == "stdio":
-                command = server.get("command")
-                if not isinstance(command, str) or not command or \
-                        not (command.startswith("./") or "/" not in command and "\\" not in command):
-                    self.error(path, f"mcpServers.{name}.command must be a bare executable name or "
-                                     "a plugin-relative path starting with './'")
+                self._check_mcp_stdio(path, name, server)
             else:
-                url = server.get("url")
-                if not isinstance(url, str) or not re.match(r"^https://|^http://(localhost|127\.|\[::1\])", url):
-                    self.error(path, f"mcpServers.{name}.url must use HTTPS (HTTP only for loopback)")
-                headers = server.get("headers") or {}
-                if not isinstance(headers, dict):
-                    self.error(path, f"mcpServers.{name}.headers must be a mapping")
-                    continue
-                for header in headers:
-                    if str(header).lower() in CREDENTIAL_HEADERS:
-                        self.error(path, f"mcpServers.{name} header {header!r} must not carry "
-                                         "credentials in package files")
+                self._check_mcp_remote(path, name, server)
+
+    def _check_mcp_stdio(self, path: Path, name: str, server: Dict[str, Any]) -> None:
+        command = server.get("command")
+        if not isinstance(command, str) or not command or \
+                not (command.startswith("./") or "/" not in command and "\\" not in command):
+            self.error(path, f"mcpServers.{name}.command must be a bare executable name or "
+                             "a plugin-relative path starting with './'")
+
+    def _check_mcp_remote(self, path: Path, name: str, server: Dict[str, Any]) -> None:
+        url = server.get("url")
+        if not isinstance(url, str) or not re.match(r"^https://|^http://(localhost|127\.|\[::1\])", url):
+            self.error(path, f"mcpServers.{name}.url must use HTTPS (HTTP only for loopback)")
+        headers = server.get("headers") or {}
+        if not isinstance(headers, dict):
+            self.error(path, f"mcpServers.{name}.headers must be a mapping")
+            return
+        for header in headers:
+            if str(header).lower() in CREDENTIAL_HEADERS:
+                self.error(path, f"mcpServers.{name} header {header!r} must not carry "
+                                 "credentials in package files")
 
     # -- marketplaces ----------------------------------------------------
     def validate_marketplace(self, path: Path) -> None:
+        """Check a marketplace.json and every local plugin it lists."""
         if not self._once(path):
             return
         self.counts["marketplaces"] += 1
@@ -1175,6 +1253,16 @@ class Validator:
             if data is not None:
                 self.error(path, "marketplace.json must contain a JSON object")
             return
+        self._check_marketplace_header(path, data)
+        plugins = data.get("plugins")
+        if not isinstance(plugins, list) or not plugins:
+            self.error(path, "'plugins' must be a non-empty list")
+            return
+        seen: Set[str] = set()
+        for index, entry in enumerate(plugins):
+            self._check_marketplace_entry(path, root, f"plugins[{index}]", entry, seen)
+
+    def _check_marketplace_header(self, path: Path, data: Dict[str, Any]) -> None:
         name = data.get("name")
         if not isinstance(name, str) or not MARKET_NAME.match(name):
             self.error(path, "marketplace 'name' is required: letters, digits, hyphens, and dots")
@@ -1184,52 +1272,55 @@ class Validator:
         owner = data.get("owner")
         if not isinstance(owner, dict) or not isinstance(owner.get("name"), str):
             self.warning(path, "owner.name should identify the marketplace owner")
-        plugins = data.get("plugins")
-        if not isinstance(plugins, list) or not plugins:
-            self.error(path, "'plugins' must be a non-empty list")
+
+    def _check_marketplace_entry(self, path: Path, root: Path, label: str, entry: Any, seen: Set[str]) -> None:
+        if not isinstance(entry, dict):
+            self.error(path, f"{label} must be an object")
             return
-        seen: Set[str] = set()
-        for index, entry in enumerate(plugins):
-            label = f"plugins[{index}]"
-            if not isinstance(entry, dict):
-                self.error(path, f"{label} must be an object")
-                continue
-            entry_name = entry.get("name")
-            if not isinstance(entry_name, str) or not MARKET_NAME.match(entry_name):
-                self.error(path, f"{label}.name is required: letters, digits, hyphens, and dots")
-            elif entry_name in seen:
-                self.error(path, f"duplicate plugin name {entry_name!r}")
-            else:
-                seen.add(entry_name)
-            source = entry.get("source")
-            if source is None:
-                self.error(path, f"{label}.source is required")
-                continue
-            if not isinstance(source, str):
-                self.info(path, f"{label}.source is a remote source; it was not validated locally")
-                continue
-            plugin_root = (root / source).resolve()
-            if not plugin_root.is_dir():
-                self.error(path, f"{label}.source {source!r} does not exist relative to "
-                                 f"{self._rel(root)}")
-                continue
-            manifest = plugin_root / "plugin.json"
-            if not manifest.is_file():
-                self.warning(path, f"{label}.source {source!r} has no root plugin.json")
-                continue
-            plugin = self.validate_plugin(plugin_root)
-            if plugin is None:
-                plugin = self._load_json(manifest) if manifest.is_file() else None
-            if isinstance(plugin, dict):
-                if isinstance(entry_name, str) and plugin.get("name") != entry_name:
-                    self.warning(path, f"{label}.name {entry_name!r} differs from plugin.json name "
-                                       f"{plugin.get('name')!r}")
-                if "version" in entry and plugin.get("version") != entry.get("version"):
-                    self.warning(path, f"{label}.version {entry.get('version')!r} differs from "
-                                       f"plugin.json version {plugin.get('version')!r}")
+        entry_name = entry.get("name")
+        self._check_entry_name(path, label, entry_name, seen)
+        source = entry.get("source")
+        if source is None:
+            self.error(path, f"{label}.source is required")
+            return
+        if not isinstance(source, str):
+            self.info(path, f"{label}.source is a remote source; it was not validated locally")
+            return
+        plugin_root = (root / source).resolve()
+        if not plugin_root.is_dir():
+            self.error(path, f"{label}.source {source!r} does not exist relative to "
+                             f"{self._rel(root)}")
+            return
+        manifest = plugin_root / "plugin.json"
+        if not manifest.is_file():
+            self.warning(path, f"{label}.source {source!r} has no root plugin.json")
+            return
+        plugin = self.validate_plugin(plugin_root)
+        if plugin is None:
+            plugin = self._load_json(manifest) if manifest.is_file() else None
+        if isinstance(plugin, dict):
+            self._compare_entry(path, label, entry, plugin)
+
+    def _check_entry_name(self, path: Path, label: str, entry_name: Any, seen: Set[str]) -> None:
+        if not isinstance(entry_name, str) or not MARKET_NAME.match(entry_name):
+            self.error(path, f"{label}.name is required: letters, digits, hyphens, and dots")
+        elif entry_name in seen:
+            self.error(path, f"duplicate plugin name {entry_name!r}")
+        else:
+            seen.add(entry_name)
+
+    def _compare_entry(self, path: Path, label: str, entry: Dict[str, Any], plugin: Dict[str, Any]) -> None:
+        entry_name = entry.get("name")
+        if isinstance(entry_name, str) and plugin.get("name") != entry_name:
+            self.warning(path, f"{label}.name {entry_name!r} differs from plugin.json name "
+                               f"{plugin.get('name')!r}")
+        if "version" in entry and plugin.get("version") != entry.get("version"):
+            self.warning(path, f"{label}.version {entry.get('version')!r} differs from "
+                               f"plugin.json version {plugin.get('version')!r}")
 
 
 def parse_version(text: str) -> Tuple[int, int]:
+    """Parse a --python-min value such as "3.9" into (3, 9); versions before 3.7 are rejected."""
     match = re.match(r"^(\d+)\.(\d+)$", text)
     if not match or int(match.group(1)) != 3 or int(match.group(2)) < 7:
         raise argparse.ArgumentTypeError("use a Python 3 version of 3.7 or later, for example 3.9")
@@ -1237,6 +1328,7 @@ def parse_version(text: str) -> Tuple[int, int]:
 
 
 def main(argv: Optional[List[str]] = None) -> int:
+    """Validate each path on the command line, print the findings, and return the exit status."""
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     parser.add_argument("paths", nargs="+", type=Path, help="files or directories to validate")
     parser.add_argument("--json", action="store_true", help="print findings as JSON")

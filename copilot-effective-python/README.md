@@ -33,7 +33,7 @@ copilot-effective-python/
 │       ├── SKILL.md
 │       ├── references/copilot-customization-reference.md
 │       └── scripts/validate_copilot_customizations.py, probe_copilot_cli.py
-├── tests/                               # stdlib unittest suites: validator, probe, and Python version-claim checks
+├── tests/                               # stdlib unittest suites: validator, probe, script shape, and Python version claims
 ├── COVERAGE.md
 └── VALIDATION.md
 ```
@@ -94,7 +94,7 @@ python3 skills/authoring-copilot-agents-and-skills/scripts/validate_copilot_cust
 # What Copilot CLI actually loads: offline, isolated COPILOT_HOME, no model quota
 python3 skills/authoring-copilot-agents-and-skills/scripts/probe_copilot_cli.py . --agent copilot-agent-skill-author
 
-# Validator tests, probe tests, and the skills' Python version claims, on every supported interpreter
+# Validator and probe tests, the scripts' shape, and the skills' Python version claims, on every supported interpreter
 for v in 3.9 3.10 3.11 3.12 3.13 3.14 3.15; do uv run --no-project --python $v python -B -m unittest discover -s tests; done
 ```
 
@@ -104,6 +104,7 @@ These skills are focused development guides. They do not copy the chapters and d
 
 `VALIDATION.md` records what was checked and how:
 
+- what changed in version 2.0.1: the bundled scripts' shape, a probe fix, and wording tests that added nothing
 - what changed in version 2.0.0, with the agent runs behind its code-shape guidance
 - the Python 3.9-3.15 review, with every version claim probed on real interpreters
 - format validation

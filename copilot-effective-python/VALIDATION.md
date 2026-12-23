@@ -1,8 +1,48 @@
 # Validation record
 
-Version 2.0.0, validated 2026-12-18. Python checks ran on CPython 3.9.25, 3.10.21, 3.11.15, 3.12.15, 3.13.15, 3.14.10, and 3.15.2 (macOS arm64, via `uv`). Copilot checks ran on Copilot CLI 1.0.95, 1.0.108, and 1.0.124.
+Version 2.0.1, validated 2026-12-19. Python checks ran on CPython 3.9.25, 3.10.21, 3.11.15, 3.12.15, 3.13.15, 3.14.10, and 3.15.2 (macOS arm64, via `uv`). Copilot checks ran on Copilot CLI 1.0.124. Version 2.0.0 was validated on 2026-12-18 on the same interpreters and on Copilot CLI 1.0.95, 1.0.108, and 1.0.124.
 
 The Python compatibility review and the authoring-agent tests below are from version 1.1.0, 2026-09-29 to 2026-09-30. They ran on CPython 3.9.25, 3.10.21, 3.11.15, 3.12.14, 3.13.15, 3.14.7, and 3.15.0rc2, and on Copilot CLI 1.0.86 and 1.0.89.
+
+## Changes in version 2.0.1
+
+### The bundled scripts follow the helper-script contract
+
+The authoring skill and agent tell agents that a helper script keeps functions under about 40 lines, nests at most three deep, and gives every public function a docstring and type hints. The 2026-12-17 review found that the plugin's own two scripts did not. Both do now:
+
+| In `validate_copilot_customizations.py` and `probe_copilot_cli.py` | Version 2.0.0 | Version 2.0.1 |
+|---|---|---|
+| Longest function, without its docstring | 132 lines (the probe's `main`) | 40 lines |
+| Functions over 40 lines | 8 | 0 |
+| Deepest nesting | 5 | 3 |
+| Public functions with a docstring | 5 of 27 | 37 of 37 |
+
+Apart from the probe fixes below, their behavior did not change. Before any edit, 171 cases were recorded twice on Python 3.9 and 3.15.2, with identical results. After the change, all 171 gave the same output, error output, and exit status on both versions. The cases ran:
+
+- the validator on a corpus with one case per check family, on this plugin, and on the 28 helper skills written in the wording tests of 2026-12-18 and 2026-12-19;
+- the probe against Copilot CLI 1.0.124, and against a fake CLI for the paths the real one does not take: unreadable skill lists, skills that fail to load, timeouts, and agent instructions missing from the prompt.
+
+Together with the unit tests, these cases run every line of the functions that were split or rewritten, except three: two errors in the YAML flow parser, which the balanced-bracket check rules out, and "missing SKILL.md", which needs an unreadable folder that the cases do not create.
+
+`tests/test_bundled_script_shape.py` checks the contract on every bundled script, so a later change cannot break it unnoticed.
+
+### Probe fixes
+
+- With `--copilot` given as a relative path, such as `./bin/copilot`, the probe crashed with `FileNotFoundError`, because it runs the CLI from another folder. It now resolves the path first.
+- A `plugin.json` with a byte-order mark, invalid JSON, or no `name` stopped the probe with a traceback and exit status 1. The probe now says why it cannot read the file and exits 2, as it does for other plugins it cannot use.
+
+`tests/test_probe_copilot_cli.py` covers both. It also checks that the probe removes its temporary `COPILOT_HOME` and stops its stub server when the CLI rejects an agent, and how it finds the distinctive line of an agent's instructions.
+
+### Wording tests on 2026-12-19: nothing added
+
+The second round named two of its rejected wording changes as worth testing again. They were tested once more, each in its own copy of the plugin, with pass rules fixed before 32 Claude Sonnet runs:
+
+| Change | Result | Decision |
+|---|---|---|
+| Step 4 of the chapter skills: numbers with business meaning are named constants | Pricing task: 3 of 5 outputs without it, 5 of 5 with it; the rule needed a margin of 3. New rental-quote task: 0 of 5 with and without; every output in both groups leaves a bare 2 for "half" or "double" | Not added |
+| Helper-script contract: docstrings state arguments, return value, and exceptions | Link-checker task: 0 of 3 with and without. Across the link-checker and duplicate-file tasks, helpers written with it more often state something false: 3 of 6 against 1 of 6, mostly a promise of absolute paths that are relative when the folder is given as a relative path | Not added |
+
+The Item 31 rewrite dropped on 2026-12-17, which asked for named results, is no longer needed: on the two refactoring tasks, 18 of 20 outputs returned a `NamedTuple` through step 4 alone.
 
 ## Changes in version 2.0.0
 
@@ -70,7 +110,7 @@ The fix gave the expected result on CLI 1.0.95, 1.0.108, and 1.0.124 for a norma
 - **Frontmatter.** Every `SKILL.md` frontmatter contains exactly `name` and `description`, and each name matches its folder. The agent's frontmatter has `name`, `description`, and `tools`, using documented aliases only.
 - **Item coverage.** All Items 1-125 occur in chapter-specific decision guidance, in their correct chapter; the revisions kept every item number.
 - **Size.** Each chapter skill has 822-1152 words and is well under 500 lines. The agent body has about 8,200 characters, against the cloud agent's 30,000-character limit.
-- **Contents.** Chapter skill folders contain only `SKILL.md`. The authoring skill adds `references/` and `scripts/`, and both scripts use only the standard library.
+- **Contents.** Chapter skill folders contain only `SKILL.md`. The authoring skill adds `references/` and `scripts/`. Both scripts use only the standard library and follow the helper-script contract, which `tests/test_bundled_script_shape.py` checks.
 
 ## Python 3.9-3.15 compatibility review
 

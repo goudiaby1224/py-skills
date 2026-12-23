@@ -6,13 +6,13 @@
   },
   "metadata": {
     "description": "Effective Python skills and a Copilot agent-and-skill authoring agent for GitHub Copilot.",
-    "version": "2.0.0"
+    "version": "2.0.1"
   },
   "plugins": [
     {
       "name": "effective-python",
       "description": "Fourteen Effective Python (3rd ed.) chapter skills covering Items 1-125 for Python 3.9-3.15, plus an agent and skill for authoring in-house Copilot agents and skills.",
-      "version": "2.0.0",
+      "version": "2.0.1",
       "source": "./"
     }
   ]
