@@ -1,6 +1,6 @@
 # Chapter coverage
 
-Source: Brett Slatkin, *Effective Python*, third edition, user-supplied ebook. All 14 chapters and 125 numbered items are represented. The item references are traceability aids, not a claim that these short skills reproduce every detail or example. Every skill targets Python 3.9 through 3.15; version-gated advice names its minimum version and a 3.9 fallback.
+Source: Brett Slatkin, *Effective Python*, third edition, ebook. All 14 chapters and 125 numbered items are represented. The item references are traceability aids, not a claim that these short skills reproduce every detail or example. Every skill targets Python 3.9 through 3.15; version-gated advice names its minimum version and a 3.9 fallback.
 
 | Chapter | Title | Items | Skill |
 |---|---|---|---|

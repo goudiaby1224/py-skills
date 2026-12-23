@@ -2,7 +2,7 @@
 
 A GitHub Copilot plugin with three parts:
 
-- **Fourteen chapter skills.** One for each chapter of Brett Slatkin's *Effective Python*, third edition, covering Items 1-125 as original, practical development instructions. The source was the ebook supplied by the user, and its contents are not bundled here.
+- **Fourteen chapter skills.** One for each chapter of Brett Slatkin's *Effective Python*, third edition, covering Items 1-125 as original, practical development instructions. They were written from the ebook, and its text is not bundled here.
 - **A custom agent, `copilot-agent-skill-author`.** It writes, packages, and reviews in-house Copilot agents and skills.
 - **The agent's companion skill, `authoring-copilot-agents-and-skills`.** It holds the agent's rules, a reference, a validator, and an offline Copilot CLI probe.
 

@@ -17,13 +17,16 @@ import collections.abc
 import concurrent.futures
 import contextlib
 import copy
+import dataclasses
 import datetime
 import decimal
 import enum
 import functools
 import importlib.metadata
+import importlib.resources
 import inspect
 import itertools
+import os
 import subprocess
 import sys
 import tempfile
@@ -32,6 +35,7 @@ import typing
 import unittest
 import unittest.mock
 import warnings
+import zipfile
 from typing import Callable, List, Tuple
 
 
@@ -269,6 +273,89 @@ def _bytestring_deprecated() -> bool:
     return warns(lambda: type("X", (collections.abc.ByteString,), {}), DeprecationWarning)
 
 
+def _default_text_encoding_is_utf8() -> bool:
+    env = {k: v for k, v in os.environ.items() if not k.startswith(("LC_", "LANG", "PYTHON"))}
+    env["LC_ALL"] = "en_US.ISO8859-1"
+    code = "import locale, tempfile; locale.setlocale(locale.LC_ALL, ''); print(tempfile.TemporaryFile('w').encoding)"
+    encoding = subprocess.run([sys.executable, "-c", code], env=env, capture_output=True, text=True).stdout.strip()
+    if not encoding:  # no Latin-1 locale on this system, so nothing tells the versions apart
+        return sys.version_info >= (3, 15)
+    return encoding.lower().replace("-", "") == "utf8"
+
+
+def _lazy_modules_defers_imports() -> bool:
+    source = "__lazy_modules__ = ['fractions']\nimport fractions, sys\nsys.exit('fractions' in sys.modules)\n"
+    with tempfile.TemporaryDirectory() as folder:
+        script = os.path.join(folder, "lazy_check.py")
+        with open(script, "w", encoding="utf-8") as file:
+            file.write(source)
+        return subprocess.run([sys.executable, script], capture_output=True).returncode == 0
+
+
+def _profile_import_warns() -> bool:
+    command = [sys.executable, "-W", "error::DeprecationWarning", "-c", "import profile"]
+    return subprocess.run(command, capture_output=True).returncode != 0
+
+
+def _strptime_without_year_raises() -> bool:
+    return raises(lambda: datetime.datetime.strptime("03 15", "%m %d"), ValueError)
+
+
+def _runs(source: str, *flags: str) -> bool:
+    """Whether a fresh interpreter runs the source without an error."""
+    return subprocess.run([sys.executable, *flags, "-c", source], capture_output=True).returncode == 0
+
+
+def _future_union_hint_resolves() -> bool:
+    return _runs("from __future__ import annotations\nimport typing\ndef f(x: int | None): ...\ntyping.get_type_hints(f)")
+
+
+def _metaclass_namespace_lacks_annotations() -> bool:
+    seen: List[bool] = []
+
+    class Meta(type):
+        def __new__(mcls, name, bases, namespace):  # type: ignore[no-untyped-def]
+            seen.append("__annotations__" in namespace)
+            return super().__new__(mcls, name, bases, namespace)
+
+    # compiled apart because this file's own future import would keep the annotations
+    exec(compile("class C(metaclass=Meta):\n    a: int\n", "<claim>", "exec", dont_inherit=True), {"Meta": Meta})
+    return seen == [False]
+
+
+def _semaphore_from_outside_the_loop_works() -> bool:
+    return _runs("import asyncio\ns = asyncio.Semaphore(1)\nasync def use():\n    async with s:\n        await asyncio.sleep(0)\n"
+                 "async def main():\n    await asyncio.gather(use(), use(), use())\nasyncio.run(main())")
+
+
+def _suppress_reaches_into_groups() -> bool:
+    group = getattr(builtins, "ExceptionGroup", None)
+    if group is None:
+        return False
+
+    def suppressed() -> None:
+        with contextlib.suppress(ValueError):
+            raise group("g", [ValueError()])
+    return not raises(suppressed, group)
+
+
+def _reads_namespace_package_data(zipped: bool) -> bool:
+    """Read a data file from a package without __init__.py, in a folder or in a ZIP file."""
+    code = "import importlib.resources, sys; sys.path.insert(0, sys.argv[1]); " \
+           "importlib.resources.files('nspkg').joinpath('data.txt').read_text()"
+    with tempfile.TemporaryDirectory() as folder:
+        root = os.path.join(folder, "site.zip" if zipped else "site")
+        if zipped:
+            with zipfile.ZipFile(root, "w") as archive:
+                archive.writestr("nspkg/", "")  # zipapp writes folder entries; without one, importing needs 3.14
+                archive.writestr("nspkg/data.txt", "x")
+        else:
+            os.makedirs(os.path.join(root, "nspkg"))
+            with open(os.path.join(root, "nspkg", "data.txt"), "w", encoding="utf-8") as file:
+                file.write("x")
+        return subprocess.run([sys.executable, "-c", code, root], capture_output=True).returncode == 0
+
+
 # (chapter, item, claim, since, probe); COVERAGE.md lists the skill for each chapter
 CLAIMS: List[Tuple[str, str, str, Tuple[int, int], Callable[[], bool]]] = [
     ("01", "3/9", "match statement", (3, 10), lambda: compiles("match x:\n    case 1:\n        pass\n")),
@@ -277,11 +364,13 @@ CLAIMS: List[Tuple[str, str, str, Tuple[int, int], Callable[[], bool]]] = [
     ("01", "3", "int | None evaluated at runtime", (3, 10), lambda: evaluates("int | None")),
     ("01", "notes", "unparenthesized := in a subscript", (3, 10), lambda: compiles("a[i := 0]\n")),
     ("01", "notes", "except A, B without parentheses", (3, 14), lambda: compiles("try:\n    pass\nexcept ValueError, TypeError:\n    pass\n")),
+    ("02", "10", "open() defaults to UTF-8 (PEP 686)", (3, 15), _default_text_encoding_is_utf8),
     ("02", "11", "same-quote f-string expressions (PEP 701)", (3, 12), lambda: compiles('f"{", ".join([])}"\n')),
     ("02", "12", "f-string of (str, Enum) member shows the name", (3, 11), _enum_fstring_uses_name),
     ("02", "12", "str() of IntEnum member is the value", (3, 11), _intenum_str_is_value),
     ("02", "13", "invalid escapes are SyntaxWarning", (3, 12), _invalid_escape_syntax_warning),
     ("02", "notes", "enum.StrEnum", (3, 11), lambda: hasattr(enum, "StrEnum")),
+    ("02", "notes", "encoding='locale'", (3, 10), lambda: _runs("import os; open(os.devnull, encoding='locale')")),
     ("02", "notes", "template strings", (3, 14), lambda: compiles('t"x"\n')),
     ("03", "18", "zip(strict=True)", (3, 10), lambda: not raises(lambda: list(zip([1], [2], strict=True)), TypeError)),
     ("03", "24", "itertools.pairwise", (3, 10), lambda: hasattr(itertools, "pairwise")),
@@ -291,8 +380,11 @@ CLAIMS: List[Tuple[str, str, str, Tuple[int, int], Callable[[], bool]]] = [
     ("03", "notes", "copying itertools iterators raises", (3, 14), _itertools_copy_rejected),
     ("03", "notes", "return in finally warns (PEP 765)", (3, 14), _finally_return_warns),
     ("04", "29", "dataclass slots=", (3, 10), lambda: has_param(__import__("dataclasses").dataclass, "slots")),
+    ("04", "29", "dataclass kw_only= and KW_ONLY", (3, 10), lambda: hasattr(dataclasses, "KW_ONLY")),
+    ("04", "29", "unquoted forward reference in a class body", (3, 14), lambda: _runs("class A:\n    b: B\nclass B: ...")),
     ("04", "29", "unhashable dataclass default rejected", (3, 11), _dataclass_rejects_unhashable_default),
     ("04", "notes", "copy.replace", (3, 13), lambda: hasattr(copy, "replace")),
+    ("05", "32", "get_type_hints resolves X | None under the future import", (3, 10), _future_union_hint_resolves),
     ("05", "36", "datetime.UTC", (3, 11), lambda: hasattr(datetime, "UTC")),
     ("05", "36", "utcnow() deprecated", (3, 12), lambda: warns(datetime.datetime.utcnow, DeprecationWarning)),
     ("05", "36", "builtin sentinel()", (3, 15), lambda: hasattr(builtins, "sentinel")),
@@ -310,11 +402,15 @@ CLAIMS: List[Tuple[str, str, str, Tuple[int, int], Callable[[], bool]]] = [
     ("07", "57", "subclassing ByteString deprecated", (3, 12), _bytestring_deprecated),
     ("07", "notes", "bool(NotImplemented) raises", (3, 14), _bool_notimplemented_raises),
     ("08", "59", "classmethod over property returns a bound method", (3, 13), _classmethod_property_is_bound_method),
+    ("08", "61", "cached_property no longer locks", (3, 12), lambda: not hasattr(functools.cached_property(len), "lock")),
+    ("08", "63/98", "__lazy_modules__ defers imports", (3, 15), _lazy_modules_defers_imports),
     ("08", "64", "__set_name__ errors propagate unwrapped", (3, 12), _set_name_error_unwrapped),
     ("08", "65", "inspect.get_annotations", (3, 10), lambda: hasattr(inspect, "get_annotations")),
+    ("08", "65", "metaclass namespace has no __annotations__", (3, 14), _metaclass_namespace_lacks_annotations),
     ("08", "notes", "entry_points(group=)", (3, 10), _entry_points_group),
     ("08", "notes", "entry_points() dict .get() removed", (3, 12), lambda: not hasattr(importlib.metadata.entry_points(), "get")),
     ("08", "notes", "AttributeError name= keyword", (3, 10), lambda: not raises(lambda: AttributeError("x", name="y"), TypeError)),
+    ("08", "notes", "__firstlineno__", (3, 13), lambda: "__firstlineno__" in _class_namespace_keys()),
     ("08", "notes", "__static_attributes__", (3, 13), lambda: {"__static_attributes__", "__firstlineno__"} <= _class_namespace_keys()),
     ("09", "67", "Popen(process_group=)", (3, 11), lambda: has_param(subprocess.Popen, "process_group")),
     ("09", "68", "sys._is_gil_enabled", (3, 13), lambda: hasattr(sys, "_is_gil_enabled")),
@@ -322,8 +418,12 @@ CLAIMS: List[Tuple[str, str, str, Tuple[int, int], Callable[[], bool]]] = [
     ("09", "70", "asyncio.QueueShutDown", (3, 13), lambda: hasattr(asyncio, "QueueShutDown")),
     ("09", "74", "Executor.map(buffersize=)", (3, 14), lambda: has_param(concurrent.futures.Executor.map, "buffersize")),
     ("09", "75", "asyncio.TaskGroup", (3, 11), lambda: hasattr(asyncio, "TaskGroup")),
+    ("09", "75", "a semaphore made outside the loop works when contended", (3, 10), _semaphore_from_outside_the_loop_works),
     ("09", "76", "contextlib.aclosing", (3, 10), lambda: hasattr(contextlib, "aclosing")),
     ("09", "76", "aiter and anext builtins", (3, 10), lambda: hasattr(builtins, "anext")),
+    ("09", "77", "get_event_loop() without a loop warns or raises", (3, 12),
+     lambda: not _runs("import asyncio; asyncio.get_event_loop()", "-W", "error::DeprecationWarning")),
+    ("09", "77", "get_event_loop() without a loop raises", (3, 14), lambda: not _runs("import asyncio; asyncio.get_event_loop()")),
     ("09", "78", "asyncio.timeout", (3, 11), lambda: hasattr(asyncio, "timeout")),
     ("09", "78", "timeout errors aliased to TimeoutError", (3, 11), _timeout_errors_aliased),
     ("10", "82", "async nullcontext", (3, 10), lambda: hasattr(contextlib.nullcontext, "__aenter__")),
@@ -332,8 +432,10 @@ CLAIMS: List[Tuple[str, str, str, Tuple[int, int], Callable[[], bool]]] = [
     ("10", "87", "add_note", (3, 11), lambda: hasattr(BaseException, "add_note")),
     ("10", "91", "exec(globals=) keyword", (3, 13), lambda: not raises(lambda: exec("y = 1", globals={}), TypeError)),
     ("10", "91", "exec names hidden from locals()", (3, 13), _exec_names_hidden_from_locals),
+    ("10", "notes", "suppress() reaches into an ExceptionGroup", (3, 12), _suppress_reaches_into_groups),
     ("10", "notes", "contextlib.chdir", (3, 11), lambda: hasattr(contextlib, "chdir")),
     ("10", "notes", "sys.exception()", (3, 11), lambda: hasattr(sys, "exception")),
+    ("11", "92", "importing profile is deprecated", (3, 15), _profile_import_warns),
     ("11", "92", "second cProfile profiler rejected", (3, 12), _second_cprofile_rejected),
     ("11", "95", "ctypes _pack_ without _layout_ warns", (3, 14), _ctypes_pack_warns),
     ("11", "99", "collections.abc.Buffer", (3, 12), lambda: hasattr(collections.abc, "Buffer")),
@@ -342,25 +444,43 @@ CLAIMS: List[Tuple[str, str, str, Tuple[int, int], Callable[[], bool]]] = [
     ("12", "104", "heapq max-heap functions", (3, 14), lambda: hasattr(__import__("heapq"), "heappush_max")),
     ("12", "105", "fromisoformat accepts Z", (3, 11), _fromisoformat_z),
     ("12", "105", "strptime %d without a year rejected under -W error", (3, 13), _strptime_without_year_rejected),
+    ("12", "105", "strptime %d without a year raises", (3, 15), _strptime_without_year_raises),
     ("12", "106", "localcontext keyword arguments", (3, 11), _localcontext_keywords),
     ("12", "notes", "object.__getstate__", (3, 11), lambda: hasattr(object, "__getstate__")),
     ("12", "notes", "Decimal.from_number", (3, 14), lambda: hasattr(decimal.Decimal, "from_number")),
     ("13", "108", "assertEquals alias removed", (3, 12), lambda: not hasattr(unittest.TestCase, "assertEquals")),
     ("13", "108", "unittest.makeSuite removed", (3, 13), lambda: not hasattr(unittest, "makeSuite")),
+    ("13", "108", "failUnless alias removed", (3, 12), lambda: not hasattr(unittest.TestCase, "failUnless")),
+    ("13", "108", "unittest.findTestCases removed", (3, 13), lambda: not hasattr(unittest, "findTestCases")),
+    ("13", "110", "TemporaryDirectory(ignore_cleanup_errors=)", (3, 10),
+     lambda: has_param(tempfile.TemporaryDirectory, "ignore_cleanup_errors")),
     ("13", "110", "TestCase.enterContext", (3, 11), lambda: hasattr(unittest.TestCase, "enterContext")),
     ("13", "111", "Mock rejects assertion typos", (3, 12), _mock_rejects_assertion_typos),
     ("13", "notes", "assertNoLogs", (3, 10), lambda: hasattr(unittest.TestCase, "assertNoLogs")),
     ("13", "notes", "ThreadingMock", (3, 13), lambda: hasattr(unittest.mock, "ThreadingMock")),
     ("13", "notes", "TemporaryDirectory(delete=)", (3, 12), lambda: has_param(tempfile.TemporaryDirectory, "delete")),
+    ("13", "notes", "NamedTemporaryFile(delete_on_close=)", (3, 12),
+     lambda: has_param(tempfile.NamedTemporaryFile, "delete_on_close")),
     ("13", "notes", "unittest exits 5 when no tests ran", (3, 12), _unittest_exit_status_five),
     ("14", "116", "tomllib", (3, 11), lambda: not raises(lambda: __import__("tomllib"), ImportError)),
     ("14", "116", "distutils removed", (3, 12), lambda: _module_missing("distutils")),
     ("14", "116", "cgi removed", (3, 13), lambda: _module_missing("cgi")),
+    ("14", "116", "imp and asyncore removed", (3, 12), lambda: all(map(_module_missing, ("imp", "asyncore")))),
+    ("14", "116", "imghdr, telnetlib and pipes removed", (3, 13),
+     lambda: all(map(_module_missing, ("imghdr", "telnetlib", "pipes")))),
+    ("14", "122", "annotation-only names need no quotes", (3, 14), lambda: _runs("def f(x: Missing): ...")),
     ("14", "122", "lazy import statement", (3, 15), lambda: compiles("lazy import json\n")),
     ("14", "123", "warnings.deprecated", (3, 13), lambda: hasattr(warnings, "deprecated")),
     ("14", "123", "catch_warnings(action=)", (3, 11), lambda: has_param(warnings.catch_warnings, "action")),
+    ("14", "123", "warn(skip_file_prefixes=)", (3, 12), lambda: not raises(
+        lambda: warnings.warn("x", skip_file_prefixes=("x",)), TypeError)),
+    ("14", "124", "typing.TypeAlias", (3, 10), lambda: hasattr(typing, "TypeAlias")),
     ("14", "124", "typing.override", (3, 12), lambda: hasattr(typing, "override")),
     ("14", "124", "typing.TypeIs", (3, 13), lambda: hasattr(typing, "TypeIs")),
+    ("14", "125", "importlib.resources.files() without an argument", (3, 12),
+     lambda: next(iter(inspect.signature(importlib.resources.files).parameters.values())).default is None),
+    ("14", "125", "package data in a namespace package", (3, 10), lambda: _reads_namespace_package_data(zipped=False)),
+    ("14", "125", "package data in a zipped namespace package", (3, 13), lambda: _reads_namespace_package_data(zipped=True)),
 ]
 
 
