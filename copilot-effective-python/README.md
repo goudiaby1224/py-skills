@@ -45,7 +45,7 @@ Copilot discovers skills in the immediate subdirectories of `skills/` that conta
 
 Each chapter skill is named after its chapter's topic, such as `functions` or `testing-and-debugging`. Before version 2.0.0 the names were `effective-python-NN-<topic>`. Update prompts that use the old names, and delete copied folders that still have them.
 
-The names are short, so check for clashes. Copilot loads one skill per name and prints no message about the others. With the plugin installed, a project or personal skill named `functions` hides the plugin's `functions` (observed in Copilot CLI 1.0.124).
+The names are short, so check for clashes. With the plugin installed, a project or personal skill named `functions` hides the plugin's `functions`, and Copilot prints no message. If another plugin has a skill named `functions`, Copilot lists both, as `effective-python:functions` and `<other-plugin>:functions` (observed in Copilot CLI 1.0.124).
 
 ## Install the plugin (GitHub Copilot CLI)
 
@@ -85,7 +85,7 @@ copilot -p "Say hi" --output-format json | grep skill_budget
 - **Skills.** Copy any `skills/<name>/` folder into a repository's `.github/skills/` directory, or into `~/.copilot/skills/` for personal use. Keep folder names and the exact `SKILL.md` filename unchanged.
 - **Agent.** Copy `com.github.copilot/agents/copilot-agent-skill-author.agent.md` into `.github/agents/` or `~/.copilot/agents/`. Copy the `authoring-copilot-agents-and-skills` skill folder with it, because the agent loads that skill. Without it, the agent works from its built-in rules and reports that the bundled checks could not run.
 - **Copilot cloud agent on GitHub.com.** It does not load plugins. Commit the agent file to `.github/agents/` and the skill folders to `.github/skills/` on the default branch.
-- **VS Code.** It can load this folder as an agent plugin. See [VS Code agent plugins](https://code.visualstudio.com/docs/copilot/customization/agent-plugins).
+- **VS Code.** Run **Chat: Install Plugin from Source** and enter the path of this folder. A plugin that you installed with Copilot CLI also appears in VS Code. See [VS Code agent plugins](https://code.visualstudio.com/docs/agent-customization/agent-plugins).
 
 See [GitHub's supported locations](https://docs.github.com/en/copilot/concepts/agents/about-agent-skills).
 

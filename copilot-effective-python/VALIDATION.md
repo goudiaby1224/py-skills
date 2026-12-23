@@ -50,7 +50,7 @@ The Item 31 rewrite dropped on 2026-12-17, which asked for named results, is no 
 
 The 14 chapter skills lost their `effective-python-NN-` prefix: `effective-python-05-functions` is now `functions`. Prompts and copied folders that use the old names stop matching, so the major version changed.
 
-Short names can clash. Copilot CLI 1.0.124 keeps one skill per name and prints no message:
+Short names can clash. When a skill of a project or a person has the same name as the plugin's, Copilot CLI 1.0.124 keeps one of them and prints no message:
 
 - With the plugin installed, a personal or project skill named `functions` hid the plugin's.
 - With `--plugin-dir`, a project skill hid the plugin's, and the plugin's hid a personal one.
