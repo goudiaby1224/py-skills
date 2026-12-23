@@ -369,6 +369,14 @@ class AgentTests(ValidatorCase):
         findings = self.agent('description: x\ntools: ["read", "search"]')
         self.assertEqual([f for f in findings if f.level != "INFO"], [])
 
+    def test_skills_field_must_be_a_list_of_names(self) -> None:
+        self.assertEqual(self.agent('description: x\nskills: ["demo", "plugin:demo"]'), [])
+        for number, value in enumerate(("demo", "7", "", '["demo", 7]')):
+            with self.subTest(value=value):
+                findings = self.agent(f"description: x\nskills: {value}", name=f"wrong-{number}")
+                self.assertFinding([f for f in findings if f"wrong-{number}." in f.path],
+                                   "ERROR", "skills must be a list of skill names")
+
     def test_body_limit_and_file_names(self) -> None:
         findings = self.agent("description: x", body="a" * 30001)
         self.assertFinding(findings, "ERROR", "at most 30000")

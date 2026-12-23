@@ -40,6 +40,7 @@ Companion to `../SKILL.md`. Table entries marked **observed** were measured with
 | `model-policy` | `required` | 1.0.83+: keeps model changes on the `model` list | Not documented | Not documented |
 | `reasoning-effort` | `none`…`max` | 1.0.88+ | Not documented | Not documented |
 | `deferred-tool-loading` | boolean | 1.0.79+ (plugin agents) | Not documented | Not documented |
+| `skills` | list of skill names | 1.0.22+: loads the named skills' text when the agent starts. An unknown name is ignored, in 1.0.108 and 1.0.124 with a warning. Any value other than a list of names, including an empty `skills:`, keeps the agent from loading (**observed**) | Not documented | Not documented |
 
 The cloud agent limits the Markdown body to 30,000 characters. Unknown fields produce a CLI warning but do not block loading.
 
@@ -112,6 +113,12 @@ A `SKILL.md` with missing frontmatter, invalid YAML, or a duplicate key does not
 The CLI looks for this file only at the root of the repository or folder that a user adds, as `marketplace.json` or in `.plugin/`, `.github/plugin/` or `.claude-plugin/` (**observed** 1.0.124). `source` is relative to that root, so a plugin in a subfolder has `"source": "./team-tools"`.
 
 Marketplace and plugin entry names allow letters, digits, hyphens, and dots. The CLI rejects underscores and entries without `source` (**observed**). An entry whose `source` directory is missing fails at install time.
+
+### Skill list budget
+
+Copilot CLI writes a list of skills into every prompt: project skills first, then personal, installed plugin and built-in ones. The list has room for 15,000 characters. Skills that no longer fit are listed by name only (**observed** 1.0.95, 1.0.108 and 1.0.124), so plugin skills lose their descriptions first when a user has many skills of their own. The environment variable `SKILL_CHAR_BUDGET` raises the limit, for example `SKILL_CHAR_BUDGET=30000`.
+
+`copilot -p` prints nothing about it. From 1.0.123, its JSON output has a warning: look for `skill_budget` in the output of `copilot -p "..." --output-format json` (**observed** 1.0.124). Two ways of trying a plugin do not show the problem: the probe runs without personal skills, and with `--plugin-dir` the plugin's skills come before the personal ones (**observed**).
 
 ### Install and invoke
 
@@ -225,6 +232,7 @@ if __name__ == "__main__":
 | Agent missing from `/agent` | No `description`, invalid YAML (often an unquoted description), or a root `agents/` folder in an Agent Plugins 1.0 plugin | Run the validator; double-quote descriptions; move agents to `com.github.copilot/agents/` |
 | Every plugin agent missing, skills fine | `plugin.json` saved with a UTF-8 byte-order mark, in Copilot CLI before 1.0.107 | Save it as UTF-8 without a BOM |
 | `marketplace add` fails with `File not found: marketplace.json, …` | The marketplace file is inside the plugin's folder, not at the root of the repository | Move it to `.github/plugin/` at the root and point `source` at the plugin's folder |
+| A plugin skill loads but is never chosen when many skills are installed | Its description was left out of the prompt | Set `SKILL_CHAR_BUDGET`, or remove unused skills |
 | `No such agent: x` | Plugin agent selected without its namespace | Use `<plugin>:<id>` |
 | Skill missing from `/skills` | Name or description over its limit, missing frontmatter, invalid YAML, or a duplicate key | Run the validator; `copilot skill list` shows load failures in 1.0.89 |
 | Agent cannot search files in the CLI | `tools` has no `search`, or has it without `Grep` and `Glob` in a CLI before 1.0.107 | Add the aliases; confirm with the probe |

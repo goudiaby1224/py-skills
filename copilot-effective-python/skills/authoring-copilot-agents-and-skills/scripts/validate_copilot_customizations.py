@@ -49,7 +49,7 @@ SKILL_KEYS = {"name", "description", "license", "compatibility", "metadata",
 AGENT_KEYS = {"name", "description", "tools", "model", "target", "infer",
               "disable-model-invocation", "user-invocable", "mcp-servers", "metadata",
               "handoffs", "argument-hint", "agents", "model-policy", "reasoning-effort",
-              "include-custom-instructions", "deferred-tool-loading", "strict-tools-list"}
+              "include-custom-instructions", "deferred-tool-loading", "strict-tools-list", "skills"}
 AGENT_BOOL_KEYS = ("disable-model-invocation", "user-invocable",
                    "include-custom-instructions", "deferred-tool-loading", "strict-tools-list")
 REASONING_EFFORTS = {"none", "minimal", "low", "medium", "high", "xhigh", "max"}
@@ -1014,6 +1014,10 @@ class Validator:
         agents = data.get("agents")
         if agents is not None and not (isinstance(agents, list) and all(isinstance(a, str) for a in agents)):
             self.error(file, "agents must be a list of agent names", key_line(raw, "agents"))
+        skills = data.get("skills")
+        if "skills" in data and not (isinstance(skills, list) and all(isinstance(s, str) for s in skills)):
+            self.error(file, "skills must be a list of skill names; with any other value Copilot CLI "
+                             "does not load the agent", key_line(raw, "skills"))
 
     def _check_agent_rest(self, file: Path, data: Dict[str, Any], raw: str, body: str, body_line: int) -> None:
         for key in sorted(set(data) - AGENT_KEYS):

@@ -27,7 +27,7 @@ import tempfile
 import threading
 from http.server import ThreadingHTTPServer
 from pathlib import Path
-from typing import Any, Dict, List, NamedTuple, Optional, Set, Tuple
+from typing import Any, Dict, List, NamedTuple, Optional, Set
 
 sys.dont_write_bytecode = True  # keep __pycache__ out of the shipped skill folder
 PROBE = (Path(__file__).resolve().parents[1] / "skills" / "authoring-copilot-agents-and-skills" / "scripts"
@@ -40,6 +40,7 @@ _spec.loader.exec_module(probe)
 SCHEMA = "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json"
 TIMEOUT = 240  # seconds for one CLI call
 SKILL_BODY = "This sentence stands only in the body of a fixture skill."
+USUAL_LINES = (probe.REPLY, "Changes", "Duration", "Tokens", "Resume")  # the stub's answer and the CLI's summary
 LOADS, DROPPED = "loads", "does not load"
 ADDED, REJECTED = "is added", "is rejected"
 
@@ -63,9 +64,9 @@ AGENT_CASES = (  # what the agent file has, its frontmatter, and what the CLI do
     ("skills without a value", 'description: "x"\nskills:', DROPPED),
     ("skills as a number", 'description: "x"\nskills: 7', DROPPED),
     ("a number among its skills", 'description: "x"\nskills: ["shown", 7]', DROPPED),
-    ("an unknown name in skills", 'description: "x"\nskills: ["absent"]', LOADS),
+    ("an unknown name in skills", 'description: "x"\nskills: ["absent"]', "loads with a message"),
     ("a skill's name in skills", 'description: "x"\nskills: ["shown"]', "loads with the skill's text"),
-    ("an unavailable model", 'description: "x"\nmodel: no-such-model', "loads with a warning"),
+    ("an unavailable model", 'description: "x"\nmodel: no-such-model', "loads with a message"),
 )
 SKILL_CASES = (  # what the skill has, its folder, its name, its other frontmatter, and what the CLI does with it
     ("only the required fields", "plain", "plain", 'description: "x"', LOADS),
@@ -113,6 +114,14 @@ class AgentRun(NamedTuple):
     """What happened when an agent was started: its request to the model ({} if it did not load), and the output."""
 
     request: Dict[str, Any]
+    output: str
+
+
+class SkillList(NamedTuple):
+    """The skill list of one prompt: locations of skills with a description, other names, and the CLI's output."""
+
+    described: Dict[str, str]
+    by_name: List[str]
     output: str
 
 
@@ -175,6 +184,12 @@ def run_agent(lab: Lab, plugin: Path, stem: str, agent: str = "") -> AgentRun:
     return AgentRun(request, done.stdout + done.stderr)
 
 
+def messages(output: str) -> str:
+    """Return what the CLI printed besides the answer and its summary, or "nothing"."""
+    lines = (line.strip() for line in output.splitlines())
+    return " / ".join(line for line in lines if line and not line.startswith(USUAL_LINES)) or "nothing"
+
+
 def listing(names: Set[str]) -> str:
     """Return the names in alphabetical order, or "none"."""
     return ", ".join(sorted(names)) or "none"
@@ -204,13 +219,13 @@ def alias_facts(lab: Lab) -> List[Fact]:
 
 
 def agent_outcome(lab: Lab, plugin: Path, stem: str, agent: str = "") -> str:
-    """Start the agent and say whether it loaded, and whether a skill's text or a model warning came with it."""
+    """Start the agent and say whether it loaded, and whether a skill's text or a message came with it."""
     run = run_agent(lab, plugin, stem, agent)
     if not run.request:
         return DROPPED
     if SKILL_BODY in json.dumps(run.request["messages"]):
         return "loads with the skill's text"
-    return "loads with a warning" if "preferred model" in run.output else LOADS
+    return LOADS if messages(run.output) == "nothing" else "loads with a message"
 
 
 def agent_facts(lab: Lab) -> List[Fact]:
@@ -221,11 +236,13 @@ def agent_facts(lab: Lab) -> List[Fact]:
     for number, (label, frontmatter, expected) in enumerate(AGENT_CASES):
         add_agent(plugin, f"case-{number}", frontmatter)
         facts.append(Fact(f"agent with {label}", expected, agent_outcome(lab, plugin, f"case-{number}")))
+    unselected = run_cli(lab, "--plugin-dir", str(plugin), "-p", "Say one word.")
     add_agent(plugin, "valid", 'description: "x"')
     add_agent(plugin, "in-root", 'description: "x"', folder="agents")
     marked = make_plugin(lab.work / "marked", bom=True)
     add_agent(marked, "valid", 'description: "x"')
     return facts + [
+        Fact("message about agents that do not load", "nothing", messages(unselected.stdout + unselected.stderr)),
         Fact("agent selected without its plugin's name", DROPPED, agent_outcome(lab, plugin, "valid", "valid")),
         Fact("agent in a root agents/ folder", DROPPED, agent_outcome(lab, plugin, "in-root")),
         Fact("agent of a plugin.json with a byte-order mark", LOADS, agent_outcome(lab, marked, "valid")),
@@ -281,50 +298,62 @@ def marketplace_facts(lab: Lab) -> List[Fact]:
                     Fact("plugin whose source folder is missing", "does not install", installing(lab, "absent"))]
 
 
-def skill_list(lab: Lab) -> Tuple[Dict[str, str], List[str]]:
-    """Return the prompt's skills: name to location for those with a description, and those listed by name only."""
+def skill_list(lab: Lab, *options: str) -> SkillList:
+    """Start a session and return the skill list in its prompt."""
     lab.requests.clear()
-    run_cli(lab, "-p", "Say one word.")
+    done = run_cli(lab, "-p", "Say one word.", *options)
     text = max((probe.system_text(request) for request in lab.requests), key=len, default="")
     described = re.findall(r"<name>([^<]+)</name>\s*<description>.*?</description>\s*<location>([^<]+)</location>",
                            text, re.DOTALL)
     by_name = re.search(r"\(invoke by name\): ([^\n]*)", text)
-    return dict(described), by_name.group(1).split(", ") if by_name else []
+    return SkillList(dict(described), by_name.group(1).split(", ") if by_name else [], done.stdout + done.stderr)
 
 
-def list_entry(lab: Lab, name: str) -> str:
-    """Say how the skill appears in the prompt's list."""
-    described, by_name = skill_list(lab)
-    if name in described:
+def order(skills: SkillList) -> str:
+    """Return the locations in the order in which the list shows them."""
+    return ", ".join(dict.fromkeys(skills.described.values()))
+
+
+def entry(skills: SkillList, name: str) -> str:
+    """Say how a skill appears in the list."""
+    if name in skills.described:
         return "with its description"
-    return "by name only" if name in by_name else "not at all"
+    return "by name only" if name in skills.by_name else "not at all"
 
 
 def skill_list_facts(lab: Lab) -> List[Fact]:
     """Measure the order of the prompt's skill list, and what is left out when there are many skills."""
-    home, project = lab.work / "busy-home", lab.work / "busy-project"
+    home, project, market = (lab.work / name for name in ("busy-home", "busy-project", "busy-market"))
     busy = lab._replace(env=dict(lab.env, COPILOT_HOME=str(home)), cwd=project)
-    market = make_marketplace(lab.work / "busy-market")
+    make_marketplace(market)
     for skills, names in ((project / ".github" / "skills", ("of-project", "project-and-plugin")),
                           (home / "skills", ("of-user", "user-and-plugin")),
                           (market / "tools" / "skills", ("of-plugin", "project-and-plugin", "user-and-plugin"))):
         for name in names:
             add_skill(skills, name)
+    tried = skill_list(busy, "--plugin-dir", str(market / "tools"))
     adding(busy, str(market))
     installing(busy, "busy-market")
-    described, _ = skill_list(busy)
-    order = ", ".join(dict.fromkeys(described.values()))  # a dict keeps the first of each, in order
+    installed = skill_list(busy)
     for number in range(40):
         add_skill(home / "skills", f"other-{number:02}", "Use when working on something else. " * 8)
+    crowded = skill_list(busy)
+    as_json = skill_list(busy, "--output-format", "json").output
     larger = busy._replace(env=dict(busy.env, SKILL_CHAR_BUDGET="30000"))
     return [
-        Fact("order of the skill list", "project, user, plugin, builtin", order),
+        Fact("order of the skill list", "project, user, plugin, builtin", order(installed)),
+        Fact("order of the skill list with --plugin-dir", "project, plugin, user, builtin", order(tried)),
         Fact("skill name that a project and an installed plugin share", "project",
-             described.get("project-and-plugin", "not listed")),
+             installed.described.get("project-and-plugin", "not listed")),
         Fact("skill name that a user and an installed plugin share", "user",
-             described.get("user-and-plugin", "not listed")),
-        Fact("plugin skill next to 40 others is listed", "by name only", list_entry(busy, "of-plugin")),
-        Fact("the same with SKILL_CHAR_BUDGET=30000", "with its description", list_entry(larger, "of-plugin")),
+             installed.described.get("user-and-plugin", "not listed")),
+        Fact("list entry of a plugin skill next to 40 user skills", "by name only", entry(crowded, "of-plugin")),
+        Fact("list entry of a plugin skill with SKILL_CHAR_BUDGET=30000", "with its description",
+             entry(skill_list(larger), "of-plugin")),
+        Fact("message about skills that share a name", "nothing", messages(installed.output)),
+        Fact("message about left-out descriptions with -p", "nothing", messages(crowded.output)),
+        Fact("message about left-out descriptions with --output-format json", "skill_budget",
+             "skill_budget" if "skill_budget" in as_json else "nothing"),
     ]
 
 

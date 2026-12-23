@@ -66,6 +66,20 @@ copilot --agent effective-python:copilot-agent-skill-author -p "Create a release
 
 In an interactive session, use `/agent` to pick it and `/skills` to list the skills.
 
+### If you have many other skills
+
+Copilot CLI lists your project and personal skills before the plugin's, and the list has room for 15,000 characters. Skills that no longer fit are listed by name only, so Copilot cannot see what they are for. In a test with 23 personal skills, none of this plugin's 15 descriptions fit. If you have about 20 skills or more, raise the limit in your shell profile:
+
+```sh
+export SKILL_CHAR_BUDGET=30000
+```
+
+The longer list takes more of each prompt. In Copilot CLI 1.0.123 and later, this command prints a line if descriptions are still left out. It uses one model request:
+
+```sh
+copilot -p "Say hi" --output-format json | grep skill_budget
+```
+
 ## Use without the plugin
 
 - **Skills.** Copy any `skills/<name>/` folder into a repository's `.github/skills/` directory, or into `~/.copilot/skills/` for personal use. Keep folder names and the exact `SKILL.md` filename unchanged.
