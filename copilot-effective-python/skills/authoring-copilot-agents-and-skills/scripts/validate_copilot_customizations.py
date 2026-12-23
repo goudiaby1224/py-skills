@@ -997,11 +997,16 @@ class Validator:
             self.findings.append(Finding(
                 "INFO", "(run)", f"{self._python_unchecked} Python file(s) were not syntax-checked: "
                 f"Python {running} is older than --python-min {floor}"))
+        if self._python_checked:
+            self.findings.append(Finding(
+                "INFO", "(run)", f"only the syntax of {self._python_checked} Python file(s) was checked; "
+                "a newer library feature, such as tomllib, zip(strict=) or a runtime X | None, shows only "
+                f"when the code runs, so run each script's tests under Python {floor}"))
         if self._python_checked and sys.version_info[:2] > self.python_min:
             self.findings.append(Finding(
-                "INFO", "(run)", f"Python syntax was checked with Python {running}; checks for the "
-                f"{floor} floor are best-effort (for example, nested same-quote f-strings), so also "
-                f"run this validator under Python {floor}"))
+                "INFO", "(run)", f"Python {running} finds most, but not all, syntax that is too new for "
+                f"{floor} (it misses nested same-quote f-strings), so also run this validator under "
+                f"Python {floor}"))
 
     # -- agents ----------------------------------------------------------
     def validate_agents_dir(self, agents: Path, require_suffix: bool) -> None:

@@ -326,6 +326,18 @@ class SkillTests(ValidatorCase):
         self.assertEqual([f for f in validator.findings if f.level == "ERROR"], [])
         self.assertTrue(any("not syntax-checked" in f.message for f in validator.findings))
 
+    def test_note_says_what_the_python_check_does_not_find(self) -> None:
+        folder = self.root / "a" / "library"
+        write(folder / "SKILL.md", skill_md("library"))
+        write(folder / "scripts" / "tool.py", "import tomllib\n")  # valid syntax, but missing before Python 3.11
+        for floor in ((3, 9), sys.version_info[:2]):
+            with self.subTest(floor=floor):
+                validator = vcc.Validator(floor)
+                validator.validate_path(folder)
+                validator.finish()
+                self.assertFinding(validator.findings, "INFO", "only the syntax")
+                self.assertFinding(validator.findings, "INFO", "run each script's tests under Python {}.{}".format(*floor))
+
     def test_nul_byte_script_reports_instead_of_crashing(self) -> None:
         folder = self.root / "a" / "nul"
         write(folder / "SKILL.md", skill_md("nul"))

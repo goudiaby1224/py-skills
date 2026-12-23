@@ -251,7 +251,7 @@ for v in 3.9 3.10 3.11 3.12 3.13 3.14 3.15; do uv run --no-project --python $v p
 python3 tests/measure_copilot_cli.py
 ```
 
-Run the validator under the oldest supported Python as well: syntax checks of helper scripts on a newer interpreter are best-effort. The probe sets `COPILOT_HOME` to a temporary directory, `COPILOT_OFFLINE=true`, and `COPILOT_PROVIDER_BASE_URL` to a local recorder, so it does not use or change your Copilot settings or installed plugins (it still uses the CLI's package cache) and makes no network or model calls. It cannot test web tools, organization agents, VS Code, or the cloud agent. Report those as not verified unless you exercised them.
+Run the validator under the oldest supported Python as well: a newer interpreter misses some syntax that is too new. The validator checks only the syntax of helper scripts, not the library features they use, so run their tests on the oldest version too. The probe sets `COPILOT_HOME` to a temporary directory, `COPILOT_OFFLINE=true`, and `COPILOT_PROVIDER_BASE_URL` to a local recorder, so it does not use or change your Copilot settings or installed plugins (it still uses the CLI's package cache) and makes no network or model calls. It cannot test web tools, organization agents, VS Code, or the cloud agent. Report those as not verified unless you exercised them.
 
 ## Sources
 
