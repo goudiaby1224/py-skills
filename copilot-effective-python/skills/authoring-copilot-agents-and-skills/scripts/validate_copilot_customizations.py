@@ -581,6 +581,19 @@ def _skill_file_name(folder: Path) -> Optional[str]:
     return next((n for n in names if n.lower() == "skill.md"), None)
 
 
+def _in_agent_plugin(folder: Path) -> bool:
+    """True if a skill folder lies in the skills/ folder of a plugin that declares an Agent Plugins $schema."""
+    folder = folder.resolve()
+    root = next((parent for parent in folder.parents if (parent / "plugin.json").is_file()), None)
+    if root is None or folder.relative_to(root).parts[0] != "skills":
+        return False
+    try:
+        manifest = json.loads((root / "plugin.json").read_text(encoding="utf-8-sig"))
+    except (OSError, ValueError):
+        return False
+    return isinstance(manifest, dict) and bool(AP_SCHEMA.fullmatch(str(manifest.get("$schema"))))
+
+
 def _nested_skill_dirs(folder: Path, depth: int = 0) -> List[Path]:
     """Skill folders below a grouping folder; discovery stops at the first SKILL.md."""
     if depth > 8:
@@ -799,9 +812,9 @@ class Validator:
                 found = [(nested, True) for nested in _nested_skill_dirs(child)]
             for folder, nested in found:
                 if nested:
-                    self.warning(folder / "SKILL.md", "skill is nested in a grouping folder; Copilot "
-                                 "CLI 1.0.88+ loads it, but the Agent Plugins specification and other "
-                                 f"surfaces look only at {skills.name}/<name>/SKILL.md")
+                    self._unfit_for_plugins(folder / "SKILL.md", "skill is nested in a grouping folder; the Agent "
+                                            "Plugins specification and surfaces other than Copilot CLI look only at "
+                                            f"{skills.name}/<name>/SKILL.md")
                 name = self.validate_skill_dir(folder)
                 if name and name in names:
                     self.error(folder / "SKILL.md", f"duplicate skill name {name!r} "
@@ -900,31 +913,41 @@ class Validator:
             self.info(skill, "description does not say when to use the skill; Copilot "
                              "selects skills from this text", line)
 
+    def _unfit_for_plugins(self, path: Path, message: str, line: Optional[int] = None) -> None:
+        """Report what Copilot CLI accepts in a project, but not in the skills of an Agent Plugins plugin."""
+        if _in_agent_plugin(path.parent):
+            self.error(path, f"{message}; Copilot CLI 1.0.129 does not load the skill from an Agent Plugins plugin",
+                       line)
+        else:
+            self.warning(path, message, line)
+
+    def _check_allowed_tools(self, skill: Path, allowed: Any, line: Optional[int]) -> None:
+        if isinstance(allowed, list) and all(isinstance(tool, str) for tool in allowed):
+            self._unfit_for_plugins(skill, "allowed-tools should be a space-separated string", line)
+        elif not isinstance(allowed, str):
+            self.error(skill, "allowed-tools must be a space-separated string; otherwise Copilot CLI does not load "
+                              "the skill", line)
+        if re.search(r"\b(shell|bash|powershell|execute)\b", str(allowed), re.IGNORECASE):
+            self.warning(skill, "allowed-tools pre-approves shell commands, removing the confirmation step; keep it "
+                                "only for reviewed, trusted scripts", line)
+
     def _check_skill_fields(self, skill: Path, data: Dict[str, Any], raw: str) -> None:
-        compatibility = data.get("compatibility")
-        if compatibility is not None and (not isinstance(compatibility, str)
-                                          or not 1 <= js_length(compatibility) <= 500):
+        compatibility = data.get("compatibility", "x")
+        if not isinstance(compatibility, str) or not 1 <= js_length(compatibility) <= 500:
             self.error(skill, "compatibility must be a string of 1-500 characters",
                        key_line(raw, "compatibility"))
-        if "license" in data and not isinstance(data["license"], str):
-            self.warning(skill, "license should be a string", key_line(raw, "license"))
+        if not isinstance(data.get("license", ""), str):
+            self._unfit_for_plugins(skill, "license should be a string", key_line(raw, "license"))
         self._check_string_map(skill, data, raw, "metadata")
-        allowed = data.get("allowed-tools")
-        if allowed is not None:
-            line = key_line(raw, "allowed-tools")
-            if not isinstance(allowed, str):
-                self.warning(skill, "allowed-tools should be a space-separated string", line)
-            if re.search(r"\b(shell|bash|powershell|execute)\b", str(allowed), re.IGNORECASE):
-                self.warning(skill, "allowed-tools pre-approves shell commands, removing the "
-                                    "confirmation step; keep it only for reviewed, trusted scripts",
-                             line)
+        if "allowed-tools" in data:
+            self._check_allowed_tools(skill, data["allowed-tools"], key_line(raw, "allowed-tools"))
         for key in ("user-invocable", "disable-model-invocation"):
             if key in data and not isinstance(data[key], bool):
                 self.error(skill, f"{key} must be true or false", key_line(raw, key))
         if data.get("user-invocable") is False and data.get("disable-model-invocation") is True:
             self.warning(skill, "user-invocable: false with disable-model-invocation: true "
                                 "makes the skill unusable")
-        if "argument-hint" in data and not isinstance(data["argument-hint"], str):
+        if not isinstance(data.get("argument-hint"), (str, type(None))):
             self.error(skill, "argument-hint must be a string", key_line(raw, "argument-hint"))
         for key in sorted(set(data) - SKILL_KEYS):
             self.warning(skill, f"unknown frontmatter field {key!r}; Copilot ignores it",
@@ -935,11 +958,11 @@ class Validator:
             return
         value = data[key]
         if not isinstance(value, dict):
-            self.warning(path, f"{key} should be a mapping of string keys to string values",
-                         key_line(raw, key))
+            self._unfit_for_plugins(path, f"{key} should be a mapping of string keys to string values",
+                                    key_line(raw, key))
         elif any(not isinstance(v, str) for v in value.values()):
-            self.warning(path, f"{key} values should be strings; quote numbers and booleans",
-                         key_line(raw, key))
+            self._unfit_for_plugins(path, f"{key} values should be strings; quote numbers and booleans",
+                                    key_line(raw, key))
 
     def _check_body(self, path: Path, body: str, body_line: int, folder: Path) -> None:
         if not body.strip():
@@ -1263,7 +1286,7 @@ class Validator:
             self._check_ap_manifest(manifest, data, version)
         else:
             self.error(manifest, f"Copilot CLI does not know Agent Plugins version {version!r}: it loads "
-                                 "nothing from this plugin and prints no message. Use " + AP1_SCHEMA)
+                                 "nothing from this plugin (1.0.124 does not even say so). Use " + AP1_SCHEMA)
         legacy_agents = root / "agents"
         if legacy_agents.is_dir() and any(legacy_agents.glob("*.md")):
             self.error(legacy_agents, "Agent Plugins manifests load agents only from "

@@ -270,6 +270,38 @@ class SkillTests(ValidatorCase):
         self.assertFinding(findings, "ERROR", "must match its directory")  # nested skills are validated
         self.assertEqual(self.counts["skills"], 2)
 
+    def skill_findings(self, skills: Path, fields: str) -> List[vcc.Finding]:
+        """Return the findings about one skill with these fields, checked by its own path."""
+        folder = write(skills / "demo" / "SKILL.md", skill_md("demo", extra=fields + "\n")).parent
+        return self.run_validator(folder)
+
+    def test_wrong_values_count_more_in_a_plugin(self) -> None:
+        plugin, project = self.make_plugin(), self.root / "project" / ".github"
+        legacy = self.root / "legacy"
+        write(legacy / "plugin.json", json.dumps({"name": "legacy", "version": "1.0.0", "description": "x"}))
+        for fields in ("license: 7", "license:", "metadata: {a: 1}", "metadata: [a]", "metadata:",
+                       "allowed-tools: [view]"):
+            with self.subTest(fields=fields):
+                self.assertFinding(self.skill_findings(plugin / "skills", fields), "ERROR",
+                                   "does not load the skill from an Agent Plugins plugin")
+                for skills in (project / "skills", legacy / "skills", plugin / ".github" / "skills"):
+                    findings = self.skill_findings(skills, fields)
+                    self.assertEqual([f.level for f in findings], ["WARNING"])
+
+    def test_wrong_values_that_count_everywhere(self) -> None:
+        for fields in ("compatibility:", "allowed-tools:", "allowed-tools: 7", "allowed-tools: [7]",
+                       "argument-hint: 0", "argument-hint: [x]"):
+            with self.subTest(fields=fields):
+                self.assertEqual([f.level for f in self.skill_findings(self.root / "skills", fields)], ["ERROR"])
+        self.assertEqual(self.skill_findings(self.root / "skills", "argument-hint:"), [])
+
+    def test_grouping_folder_in_a_plugin(self) -> None:
+        plugin = self.make_plugin()
+        write(plugin / "skills" / "group" / "deep" / "SKILL.md", skill_md("deep"))
+        for given in (plugin, plugin / "skills"):
+            with self.subTest(given=given.name):
+                self.assertFinding(self.run_validator(given), "ERROR", "nested in a grouping folder")
+
     def test_skill_inside_another_skill_is_reported(self) -> None:
         outer = self.root / "skills" / "outer"
         write(outer / "SKILL.md", skill_md("outer"))
