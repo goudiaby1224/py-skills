@@ -358,8 +358,8 @@ class AgentTests(ValidatorCase):
         self.assertFinding(findings, "ERROR", "user-invocable must be true or false")
         self.assertFinding(findings, "WARNING", "reasoning-effort should be")
         self.assertFinding(findings, "WARNING", "unknown frontmatter field 'sparkle'")
-        self.assertFinding(self.agent("description: x\ntarget: vscode", name="t2"),
-                           "WARNING", "hides the agent")
+        findings = self.agent("description: x\ntarget: vscode", name="t2")
+        self.assertFinding(findings, "WARNING", "Copilot CLI ignores the field")
 
     def test_tools(self) -> None:
         findings = self.agent('description: x\ntools: ["read", "search", "codebase"]')
@@ -372,13 +372,41 @@ class AgentTests(ValidatorCase):
         findings = self.agent('description: x\ntools: ["read", "search"]')
         self.assertEqual([f for f in findings if f.level != "INFO"], [])
 
-    def test_skills_field_must_be_a_list_of_names(self) -> None:
-        self.assertEqual(self.agent('description: x\nskills: ["demo", "plugin:demo"]'), [])
-        for number, value in enumerate(("demo", "7", "", '["demo", 7]')):
-            with self.subTest(value=value):
-                findings = self.agent(f"description: x\nskills: {value}", name=f"wrong-{number}")
-                self.assertFinding([f for f in findings if f"wrong-{number}." in f.path],
-                                   "ERROR", "skills must be a list of skill names")
+    def agent_findings(self, number: int, fields: str) -> List[vcc.Finding]:
+        """Return only the findings about one more agent with these fields."""
+        name = f"case-{number}"
+        return [f for f in self.agent(f"description: x\n{fields}", name=name) if f"{name}." in f.path]
+
+    def test_values_that_keep_the_agent_from_loading(self) -> None:
+        cases = ("name:", "name: 7", "model:", "model: 7", "model: []", "model: [7]", "infer: text", "infer:",
+                 "strict-tools-list: text", "skills: demo", "skills:", 'skills: ["demo", 7]',
+                 "model-policy: nonsense", "model-policy:", "reasoning-effort: 7", "reasoning-effort:",
+                 "hooks: text", "hooks:", "hooks: {SessionStart: 7}", "hooks: {SessionStart: [7]}",
+                 "github: text", "github:", "github: {toolsets: repos}", "github: {toolsets: [7]}",
+                 "github: {permissions: 7}", "github: {permissions: {contents: 7}}")
+        for number, fields in enumerate(cases):
+            with self.subTest(fields=fields):
+                self.assertFinding(self.agent_findings(number, fields), "ERROR",
+                                   f"{fields.split(':')[0]} must be ")
+                self.assertFinding(self.agent_findings(number, fields), "ERROR", "does not load the agent")
+
+    def test_values_that_the_cli_accepts(self) -> None:
+        cases = ('skills: ["demo", "plugin:demo"]', "model: x\nmodel-policy: preferred", "model: [x, y]",
+                 "strict-tools-list: true", "reasoning-effort: max", "github: {}",
+                 "github: {toolsets: [repos], permissions: {contents: read}}", "hooks: {}", "mcp-servers:",
+                 "hooks:\n  SessionStart:\n    - type: command\n      command: ./start.sh")
+        for number, fields in enumerate(cases):
+            with self.subTest(fields=fields):
+                self.assertEqual([f for f in self.agent_findings(number, fields) if f.level != "INFO"], [])
+
+    def test_fields_that_the_cli_ignores_get_a_note(self) -> None:
+        cases = ("argument-hint: x", "agents: [x]", "advancedOptions: {}", 'metadata: {owner: "x"}',
+                 "handoffs:\n  - label: Go\n    agent: x\n    prompt: y")
+        for number, fields in enumerate(cases):
+            with self.subTest(fields=fields):
+                findings = self.agent_findings(number, fields)
+                self.assertFinding(findings, "INFO", "Copilot CLI ignores it")
+                self.assertEqual([f for f in findings if f.level != "INFO"], [])
 
     def test_body_limit_and_file_names(self) -> None:
         findings = self.agent("description: x", body="a" * 30001)
@@ -393,12 +421,36 @@ class AgentTests(ValidatorCase):
     def test_wrong_types_report_instead_of_crashing(self) -> None:
         findings = self.agent("description: x\nreasoning-effort: [high]\nmcp-servers:\n"
                               "  api:\n    type: local\n    env: [A, B]")
-        self.assertFinding(findings, "WARNING", "reasoning-effort should be")
-        self.assertFinding(findings, "ERROR", "headers and env must be mappings")
+        self.assertFinding(findings, "ERROR", "reasoning-effort must be a string")
+        self.assertFinding(findings, "ERROR", "headers and env must map names to text")
 
     def test_indicator_led_agent_description(self) -> None:
         self.assertFinding(self.agent("description: `code` agent"), "ERROR",
                            "cannot start an unquoted value")
+
+    def test_incomplete_mcp_server_keeps_the_agent_from_loading(self) -> None:
+        local, remote = "'command' (text), 'args' (a list)", "'url' (text)"
+        cases = (('{command: x, args: []}', local), ('{type: local, command: x, tools: ["*"]}', local),
+                 ('{type: stdio, args: [], tools: ["*"]}', local), ('{command: x, args: [7], tools: ["*"]}', local),
+                 ('{command: x, args: [], tools: "*"}', local), ('{type: http, url: "https://x.example"}', remote),
+                 ('{type: sse, tools: ["*"]}', remote),
+                 ('{type: streamable-http, url: "https://x.example", tools: ["*"]}', "type 'local', 'stdio', 'http'"),
+                 ('{command: x, args: [], tools: ["*"], env: {PORT: 80}}', "headers and env must map names to text"),
+                 ('{command: x, args: [], tools: ["*"], timeout: "30000"}', "timeout must be a number"),
+                 ('{command: x, args: [], tools: ["*"], cwd: 7}', "cwd must be text"))
+        for number, (entry, fragment) in enumerate(cases):
+            with self.subTest(entry=entry):
+                findings = self.agent_findings(number, f"mcp-servers:\n  api: {entry}")
+                self.assertFinding(findings, "ERROR", fragment)
+                self.assertFinding(findings, "ERROR", "does not load the agent")
+
+    def test_complete_mcp_servers(self) -> None:
+        cases = ('{command: x, args: ["-y"], tools: ["*"], env: {PORT: "80", KEY: "${KEY}"}, cwd: ".", timeout: 30000}',
+                 '{type: http, url: "https://x.example", tools: [], headers: {A: "b"}}')
+        for number, entry in enumerate(cases):
+            with self.subTest(entry=entry):
+                findings = self.agent_findings(number, f"mcp-servers:\n  api: {entry}")
+                self.assertEqual([f for f in findings if f.level != "INFO"], [])
 
     def test_handoffs_and_mcp(self) -> None:
         findings = self.agent(
@@ -438,7 +490,8 @@ class PluginTests(ValidatorCase):
 
     def test_agent_plugins_1_1(self) -> None:
         plugin = self.make_plugin({"$schema": AP1_1, "name": "demo", "displayName": "Demo",
-                                   "privacyPolicyUrl": "https://example.com", "termsOfServiceUrl": "https://example.com"})
+                                   "privacyPolicyUrl": "https://example.com/privacy",
+                                   "termsOfServiceUrl": "https://example.com/terms"})
         write(plugin / "com.github.copilot" / "agents" / "helper.agent.md", agent_md("description: x"))
         write(plugin / "hooks.json", "{}")  # a portable component since 1.1
         findings = self.run_validator(plugin)

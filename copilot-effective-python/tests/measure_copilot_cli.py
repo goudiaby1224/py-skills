@@ -62,6 +62,9 @@ SCHEMA_CASES = (  # the $schema in plugin.json, and what the CLI loads from the 
     (SCHEMA.replace("1.0.0", "9.9.9"), "none"),  # an Agent Plugins version that does not exist
     ("https://example.com/plugin.schema.json", "agent in agents, skill"),  # taken as a legacy plugin
 )
+IGNORED_FIELDS = (  # fields for VS Code or GitHub.com, and three that GitHub's CLI reference spells like this
+    "advancedOptions: {}", "agents: [x]", "argument-hint: x", "handoffs: []", "metadata: {a: b}", "target: vscode",
+    "models: [x]", "modelPolicy: required", "reasoningEffort: low")
 AGENT_CASES = (  # what the agent file has, its frontmatter, and what the CLI does with it
     ("no frontmatter", None, DROPPED),
     ("no description", "name: x", DROPPED),
@@ -74,7 +77,18 @@ AGENT_CASES = (  # what the agent file has, its frontmatter, and what the CLI do
     ("an unknown name in skills", 'description: "x"\nskills: ["absent"]', "loads with a message"),
     ("a skill's name in skills", 'description: "x"\nskills: ["shown"]', "loads with the skill's text"),
     ("an unavailable model", 'description: "x"\nmodel: no-such-model', "loads with a message"),
-)
+    ("a model without a value", 'description: "x"\nmodel:', DROPPED),
+    ("an unknown model-policy", 'description: "x"\nmodel-policy: x', DROPPED),
+    ("infer as text", 'description: "x"\ninfer: x', DROPPED),
+    ("hooks and github", 'description: "x"\nhooks: {}\ngithub: {}', LOADS),
+    ("hooks as text", 'description: "x"\nhooks: x', DROPPED),
+    ("github as text", 'description: "x"\ngithub: x', DROPPED),
+    ("a complete entry in mcp-servers",  # the message says that this server does not answer
+     'description: "x"\nmcp-servers:\n  api: {command: "true", args: [], tools: ["*"]}', "loads with a message"),
+    ("an entry without tools in mcp-servers",
+     'description: "x"\nmcp-servers:\n  api: {command: "true", args: []}', DROPPED),
+) + tuple((f"the field {field.split(':')[0]}", f'description: "x"\n{field}', "loads with a message")
+          for field in IGNORED_FIELDS)
 SKILL_CASES = (  # what the skill has, its folder, its name, its other frontmatter, and what the CLI does with it
     ("only the required fields", "plain", "plain", 'description: "x"', LOADS),
     ("license, compatibility and metadata", "optional", "optional",

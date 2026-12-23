@@ -27,7 +27,7 @@ import sys
 import warnings
 from dataclasses import asdict, dataclass
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Set, Tuple
+from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 
 AP1_SCHEMA = "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json"
 AP_SCHEMA = re.compile(r"https://agent-plugins\.org/schemas/(.*)/plugin\.schema\.json")
@@ -52,9 +52,12 @@ SKILL_KEYS = {"name", "description", "license", "compatibility", "metadata",
 AGENT_KEYS = {"name", "description", "tools", "model", "target", "infer",
               "disable-model-invocation", "user-invocable", "mcp-servers", "metadata",
               "handoffs", "argument-hint", "agents", "model-policy", "reasoning-effort",
-              "include-custom-instructions", "deferred-tool-loading", "strict-tools-list", "skills"}
-AGENT_BOOL_KEYS = ("disable-model-invocation", "user-invocable",
-                   "include-custom-instructions", "deferred-tool-loading", "strict-tools-list")
+              "include-custom-instructions", "deferred-tool-loading", "strict-tools-list", "skills",
+              "hooks", "github", "advancedOptions"}
+# Agent fields that Copilot CLI ignores (newer versions print a warning), and where they work.
+CLI_IGNORED_AGENT_KEYS = {"advancedOptions": "VS Code's Local harness", "agents": "VS Code's Local harness",
+                          "argument-hint": "VS Code's Local harness", "handoffs": "VS Code and other IDEs",
+                          "metadata": "the cloud agent"}
 # Where Copilot CLI looks below the folder that a user adds as a marketplace; it reads the first file it finds.
 MARKETPLACE_FILES = ("marketplace.json", ".plugin/marketplace.json", ".github/plugin/marketplace.json",
                      ".claude-plugin/marketplace.json")
@@ -588,6 +591,73 @@ def key_line(raw: str, key: str) -> Optional[int]:
 
 
 # --------------------------------------------------------------------------
+# What an agent's fields must hold. Copilot CLI checks every field it knows:
+# with a wrong value the agent does not load, and no message says so
+# (observed in 1.0.108 and 1.0.124; 1.0.95 does not check hooks yet).
+# --------------------------------------------------------------------------
+
+def _is_text(value: Any) -> bool:
+    return isinstance(value, str)
+
+
+def _is_flag(value: Any) -> bool:
+    return isinstance(value, bool)
+
+
+def _is_list_of(kind: type, value: Any) -> bool:
+    return isinstance(value, list) and all(isinstance(item, kind) for item in value)
+
+
+def _is_model(value: Any) -> bool:
+    return _is_text(value) or (_is_list_of(str, value) and bool(value))
+
+
+def _is_text_map(value: Any) -> bool:
+    return isinstance(value, dict) and all(isinstance(item, str) for item in value.values())
+
+
+def _is_hook_map(value: Any) -> bool:
+    return isinstance(value, dict) and all(_is_list_of(dict, hooks) for hooks in value.values())
+
+
+def _is_github(value: Any) -> bool:
+    return (isinstance(value, dict) and _is_list_of(str, value.get("toolsets", []))
+            and _is_text_map(value.get("permissions", {})))
+
+
+AGENT_VALUES: Dict[str, Tuple[Callable[[Any], bool], str]] = {
+    "name": (_is_text, "a string"),
+    "model": (_is_model, "a string or a list of strings"),
+    "model-policy": (lambda value: value in ("preferred", "required"), "'preferred' or 'required'"),
+    "reasoning-effort": (_is_text, "a string"),
+    "skills": (lambda value: _is_list_of(str, value), "a list of skill names"),
+    "hooks": (_is_hook_map, "a mapping of event names to lists of hooks"),
+    "github": (_is_github, "a mapping of 'toolsets' to a list of names and 'permissions' to a mapping"),
+    "infer": (_is_flag, "true or false"),
+    "disable-model-invocation": (_is_flag, "true or false"),
+    "user-invocable": (_is_flag, "true or false"),
+    "include-custom-instructions": (_is_flag, "true or false"),
+    "deferred-tool-loading": (_is_flag, "true or false"),
+    "strict-tools-list": (_is_flag, "true or false"),
+}
+NOT_LOADED = "Copilot CLI does not load the agent and prints no message"
+
+
+def _mcp_server_needs(config: Dict[str, Any]) -> Optional[str]:
+    """Return what an agent's mcp-servers entry must have and lacks, or None."""
+    kind = config.get("type", "local")
+    if kind in ("local", "stdio"):
+        complete = _is_text(config.get("command")) and _is_list_of(str, config.get("args"))
+        needed = "'command' (text), 'args' (a list) and 'tools' (a list, [\"*\"] for all)"
+    elif kind in ("http", "sse"):
+        complete = _is_text(config.get("url"))
+        needed = "'url' (text) and 'tools' (a list, [\"*\"] for all)"
+    else:
+        return "type 'local', 'stdio', 'http' or 'sse'"
+    return None if complete and _is_list_of(str, config.get("tools")) else needed
+
+
+# --------------------------------------------------------------------------
 # Validator
 # --------------------------------------------------------------------------
 
@@ -987,51 +1057,48 @@ class Validator:
             self.error(file, "frontmatter 'description' is required; Copilot skips agents "
                              "without it", key_line(raw, "description") or 2)
         name = data.get("name")
-        if name is None:
-            return
-        if not isinstance(name, str):
-            self.error(file, "name must be a string", key_line(raw, "name"))
-        elif name != stem:
+        if isinstance(name, str) and name != stem:
             self.info(file, f"name {name!r} is a display name; the agent ID is {stem!r} "
                             "(from the file name)", key_line(raw, "name"))
 
     def _check_agent_fields(self, file: Path, data: Dict[str, Any], raw: str) -> None:
-        model = data.get("model")
-        if model is not None and not (isinstance(model, str) or
-                                      (isinstance(model, list) and all(isinstance(m, str) for m in model))):
-            self.error(file, "model must be a string or a list of strings", key_line(raw, "model"))
+        for key, (accepts, requirement) in AGENT_VALUES.items():
+            if key in data and not accepts(data[key]):
+                self.error(file, f"{key} must be {requirement}; with any other value {NOT_LOADED}",
+                           key_line(raw, key))
+        effort = data.get("reasoning-effort")
+        if isinstance(effort, str) and effort not in REASONING_EFFORTS:
+            self.warning(file, "reasoning-effort should be one of " + ", ".join(sorted(REASONING_EFFORTS)),
+                         key_line(raw, "reasoning-effort"))
+        if "infer" in data:
+            self.warning(file, "'infer' is retired; use disable-model-invocation and "
+                               "user-invocable", key_line(raw, "infer"))
+        if data.get("user-invocable") is False and data.get("disable-model-invocation") is True:
+            self.warning(file, "user-invocable: false with disable-model-invocation: true makes "
+                               "the agent unusable")
+        if data.get("hooks"):
+            self.info(file, "only the shape of hooks is checked; an unknown event or an incomplete hook also "
+                            "keeps the agent from loading, so start it with probe_copilot_cli.py --agent",
+                      key_line(raw, "hooks"))
+        self._check_ide_fields(file, data, raw)
+
+    def _check_ide_fields(self, file: Path, data: Dict[str, Any], raw: str) -> None:
+        """Check the fields that Copilot CLI ignores."""
         target = data.get("target")
         if target is not None:
             if target not in ("vscode", "github-copilot"):
                 self.error(file, "target must be 'vscode' or 'github-copilot'", key_line(raw, "target"))
             else:
-                self.warning(file, f"target {target!r} hides the agent from other surfaces; omit "
-                                   "it for a cross-surface agent", key_line(raw, "target"))
-        if "infer" in data:
-            self.warning(file, "'infer' is retired; use disable-model-invocation and "
-                               "user-invocable", key_line(raw, "infer"))
-        for key in AGENT_BOOL_KEYS:
-            if key in data and not isinstance(data[key], bool):
-                self.error(file, f"{key} must be true or false", key_line(raw, key))
-        if data.get("user-invocable") is False and data.get("disable-model-invocation") is True:
-            self.warning(file, "user-invocable: false with disable-model-invocation: true makes "
-                               "the agent unusable")
-        effort = data.get("reasoning-effort")
-        if effort is not None and (not isinstance(effort, str) or effort not in REASONING_EFFORTS):
-            self.warning(file, "reasoning-effort should be one of " + ", ".join(sorted(REASONING_EFFORTS)),
-                         key_line(raw, "reasoning-effort"))
-        if "model-policy" in data and data["model-policy"] != "required":
-            self.warning(file, "model-policy is documented only with the value 'required'",
-                         key_line(raw, "model-policy"))
+                self.warning(file, f"target {target!r} names one environment for the agent; omit it for a "
+                                   "cross-surface agent. Copilot CLI ignores the field, and VS Code uses it "
+                                   "only to check the file", key_line(raw, "target"))
         if "argument-hint" in data and not isinstance(data["argument-hint"], str):
             self.error(file, "argument-hint must be a string", key_line(raw, "argument-hint"))
-        agents = data.get("agents")
-        if agents is not None and not (isinstance(agents, list) and all(isinstance(a, str) for a in agents)):
+        if "agents" in data and not _is_list_of(str, data["agents"]):
             self.error(file, "agents must be a list of agent names", key_line(raw, "agents"))
-        skills = data.get("skills")
-        if "skills" in data and not (isinstance(skills, list) and all(isinstance(s, str) for s in skills)):
-            self.error(file, "skills must be a list of skill names; with any other value Copilot CLI "
-                             "does not load the agent", key_line(raw, "skills"))
+        for key, place in CLI_IGNORED_AGENT_KEYS.items():
+            if key in data:
+                self.info(file, f"{key} works only in {place}; Copilot CLI ignores it", key_line(raw, key))
 
     def _check_agent_rest(self, file: Path, data: Dict[str, Any], raw: str, body: str, body_line: int) -> None:
         for key in sorted(set(data) - AGENT_KEYS):
@@ -1085,13 +1152,11 @@ class Validator:
                 self.error(file, f"handoffs[{index}] needs string 'label' and 'agent'", line)
             elif "send" in item and not isinstance(item["send"], bool):
                 self.error(file, f"handoffs[{index}].send must be true or false", line)
-        self.info(file, "handoffs are used by VS Code and IDEs; Copilot cloud agent ignores them",
-                  line)
 
     def _check_mcp_servers(self, file: Path, data: Dict[str, Any], raw: str) -> None:
         if "mcp-servers" not in data:
             return
-        servers = data["mcp-servers"]
+        servers = {} if data["mcp-servers"] is None else data["mcp-servers"]
         line = key_line(raw, "mcp-servers")
         if not isinstance(servers, dict):
             self.error(file, "mcp-servers must be a mapping of server names to configurations", line)
@@ -1099,23 +1164,31 @@ class Validator:
         self.info(file, "mcp-servers in agent frontmatter is not used by VS Code and other IDEs",
                   line)
         for server, config in servers.items():
-            if not isinstance(config, dict):
+            if isinstance(config, dict):
+                self._check_mcp_server(file, f"mcp-servers.{server}", config, line)
+            else:
                 self.error(file, f"mcp-servers.{server} must be a mapping", line)
-                continue
-            headers = config.get("headers") or {}
-            env = config.get("env") or {}
-            if not isinstance(headers, dict) or not isinstance(env, dict):
-                self.error(file, f"mcp-servers.{server} headers and env must be mappings", line)
-                continue
-            for header in headers:
-                if str(header).lower() in CREDENTIAL_HEADERS:
-                    self.error(file, f"mcp-servers.{server} header {header!r} carries credentials; "
-                                     "configure secrets outside committed files", line)
-            for env_key, env_value in env.items():
-                if re.search(r"(token|secret|password|api[_-]?key)", str(env_key), re.IGNORECASE) \
-                        and isinstance(env_value, str) and env_value and "$" not in env_value:
-                    self.error(file, f"mcp-servers.{server} env {env_key!r} looks like a literal "
-                                     "secret; reference an environment variable instead", line)
+
+    def _check_mcp_server(self, file: Path, label: str, config: Dict[str, Any], line: Optional[int]) -> None:
+        needed = _mcp_server_needs(config)
+        if needed:
+            self.error(file, f"{label} needs {needed}; otherwise {NOT_LOADED}", line)
+        if not _is_text(config.get("cwd", "")) or not isinstance(config.get("timeout", 0), (int, float)):
+            self.error(file, f"{label} cwd must be text and timeout must be a number; otherwise {NOT_LOADED}", line)
+        headers, env = config.get("headers", {}), config.get("env", {})
+        if not _is_text_map(headers) or not _is_text_map(env):
+            self.error(file, f"{label} headers and env must map names to text (quote numbers); "
+                             f"otherwise {NOT_LOADED}", line)
+            return
+        for header in headers:
+            if str(header).lower() in CREDENTIAL_HEADERS:
+                self.error(file, f"{label} header {header!r} carries credentials; "
+                                 "configure secrets outside committed files", line)
+        for env_key, env_value in env.items():
+            if re.search(r"(token|secret|password|api[_-]?key)", str(env_key), re.IGNORECASE) \
+                    and env_value and "$" not in env_value:
+                self.error(file, f"{label} env {env_key!r} looks like a literal "
+                                 "secret; reference an environment variable instead", line)
 
     # -- plugins ---------------------------------------------------------
     def validate_plugin(self, root: Path) -> Optional[Dict[str, Any]]:
