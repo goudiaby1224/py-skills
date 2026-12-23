@@ -2,7 +2,8 @@
 """Measure how Copilot CLI treats small fixture plugins, and compare that with what this plugin's guidance says.
 
 The authoring skill's reference marks such statements **observed**. Run this script after a Copilot CLI upgrade.
-When a line starts with CHANGED, correct the guidance first, and then the expected value here.
+When a line starts with CHANGED, correct the guidance first, and then the expected value here. The expected values
+hold for 1.0.124 and 1.0.129; where these two differ, the version that runs decides (see enforces_format).
 
 Usage:
     python3 tests/measure_copilot_cli.py [--copilot PATH]
@@ -43,6 +44,7 @@ TIMEOUT = 240  # seconds for one CLI call
 SKILL_BODY = "This sentence stands only in the body of a fixture skill."
 USUAL_LINES = (probe.REPLY, "Changes", "Duration", "Tokens", "Resume")  # the stub's answer and the CLI's summary
 LOADS, DROPPED = "loads", "does not load"
+LENIENT = "loads, but a CLI that enforces the format drops it from an Agent Plugins plugin"
 ADDED, REJECTED = "is added", "is rejected"
 
 ALIAS_TOOLS = {  # what each alias grants besides the tools that every agent gets
@@ -93,10 +95,16 @@ SKILL_CASES = (  # what the skill has, its folder, its name, its other frontmatt
     ("only the required fields", "plain", "plain", 'description: "x"', LOADS),
     ("license, compatibility and metadata", "optional", "optional",
      'description: "x"\nlicense: MIT\ncompatibility: "x"\nmetadata:\n  a: "b"', LOADS),
-    ("a name that differs from its folder", "some-folder", "other-name", 'description: "x"', LOADS),
-    ("a grouping folder around it", "group/grouped", "grouped", 'description: "x"', LOADS),
+    ("a name that differs from its folder", "some-folder", "other-name", 'description: "x"', LENIENT),
+    ("a grouping folder around it", "group/grouped", "grouped", 'description: "x"', LENIENT),
     ("another skill's folder around it", "plain/inner", "inner", 'description: "x"', DROPPED),
-    ("no description", "untold", "untold", "license: MIT", LOADS),
+    ("no description", "untold", "untold", "license: MIT", LENIENT),
+    ("a number as license", "numbered", "numbered", 'description: "x"\nlicense: 7', LENIENT),
+    ("a number in metadata", "counted", "counted", 'description: "x"\nmetadata: {a: 1}', LENIENT),
+    ("a list in allowed-tools", "listed", "listed", 'description: "x"\nallowed-tools: [view]', LENIENT),
+    ("a compatibility of 501 characters", "wordy", "wordy",
+     f'description: "x"\ncompatibility: "{"c" * 501}"', LENIENT),
+    ("an empty allowed-tools", "toolless", "toolless", 'description: "x"\nallowed-tools:', DROPPED),
     ("no frontmatter", "bare", "bare", None, DROPPED),
     ("a name of 65 characters", "n" * 65, "n" * 65, 'description: "x"', DROPPED),
     ("a description of 1,025 characters", "long", "long", f'description: "{"d" * 1025}"', DROPPED),
@@ -197,6 +205,15 @@ def run_cli(lab: Lab, *args: str) -> subprocess.CompletedProcess:
     return probe.run([lab.copilot, *args], lab.env, lab.cwd, TIMEOUT)
 
 
+def enforces_format(lab: Lab) -> bool:
+    """True if this CLI enforces the format's rules for skills in an Agent Plugins plugin: 1.0.129 does, 1.0.124 not.
+
+    The limit is an inference: the release notes mention "portable hooks and skills" first for 1.0.128.
+    """
+    version = re.search(r"(\d+)\.(\d+)\.(\d+)", run_cli(lab, "--version").stdout)
+    return version is not None and tuple(int(part) for part in version.groups()) >= (1, 0, 128)
+
+
 def run_agent(lab: Lab, plugin: Path, stem: str, agent: str = "") -> AgentRun:
     """Start a plugin's agent, by default as <plugin>:<id>, and return what the CLI sent and printed."""
     lab.requests.clear()
@@ -245,7 +262,7 @@ def alias_facts(lab: Lab) -> List[Fact]:
 
 def schema_facts(lab: Lab) -> List[Fact]:
     """Measure what loads from a plugin, and which MCP servers count, depending on the $schema."""
-    facts = []
+    facts, warns = [], enforces_format(lab)
     for number, (schema, expected) in enumerate(SCHEMA_CASES):
         plugin = make_plugin(lab.work / f"schema-{number}", schema=schema)
         loaded = set()
@@ -257,8 +274,10 @@ def schema_facts(lab: Lab) -> List[Fact]:
         skills = skill_list(lab, "--plugin-dir", str(plugin))
         if "shown" in skills.described:
             loaded.add("skill")
+        said = "a warning" if "unsupported Agent Plugins version" in skills.output else messages(skills.output)
         facts += [Fact(f"loaded from a plugin with $schema {schema}", expected, listing(loaded)),
-                  Fact(f"message about a plugin with $schema {schema}", "nothing", messages(skills.output))]
+                  Fact(f"message about a plugin with $schema {schema}",
+                       "a warning" if expected == "none" and warns else "nothing", said)]
     plugin = make_plugin(lab.work / "servers")
     for label, schema, expected in (("the same version as", MCP_SCHEMA, "listed"),
                                     ("another version than", MCP_SCHEMA.replace("1.0.0", "1.1.0"), "not listed")):
@@ -377,20 +396,33 @@ def skill_place_facts(lab: Lab) -> List[Fact]:
     ]
 
 
-def skill_facts(lab: Lab) -> List[Fact]:
-    """Measure which skills load."""
-    plugin = make_plugin(lab.work / "skills-fixture")
-    for _, folder, name, rest, _ in SKILL_CASES:
-        frontmatter = None if rest is None else f"name: {name}\n{rest}"
-        write(plugin / "skills" / folder / "SKILL.md", with_frontmatter(frontmatter, SKILL_BODY))
-    done = run_cli(lab, "--plugin-dir", str(plugin), "skill", "list", "--json")
+def loaded_skills(lab: Lab, *options: str) -> Dict[str, str]:
+    """Return the skills that the CLI loads, with their descriptions."""
+    done = run_cli(lab, *options, "skill", "list", "--json")
     try:
-        loaded = {skill["name"]: skill["description"] for skill in json.loads(done.stdout)}
+        return {skill["name"]: skill["description"] for skill in json.loads(done.stdout)}
     except ValueError:
-        loaded = {}  # no readable list: every skill that should load counts as changed
-    return [Fact(f"skill with {label}", expected, LOADS if name in loaded else DROPPED)
-            for label, _, name, _, expected in SKILL_CASES] + [
-        Fact("description that the CLI shows for a skill without one", SKILL_BODY, loaded.get("untold", "none"))]
+        return {}  # no readable list: every skill that should load counts as changed
+
+
+def skill_facts(lab: Lab) -> List[Fact]:
+    """Measure which skills load from an Agent Plugins plugin, and from a project where that can differ."""
+    plugin, project = make_plugin(lab.work / "skills-fixture"), lab.work / "skills-project"
+    for _, folder, name, rest, _ in SKILL_CASES:
+        text = with_frontmatter(None if rest is None else f"name: {name}\n{rest}", SKILL_BODY)
+        write(plugin / "skills" / folder / "SKILL.md", text)
+        write(project / ".github" / "skills" / folder / "SKILL.md", text)
+    of_plugin = loaded_skills(lab, "--plugin-dir", str(plugin))
+    of_project = loaded_skills(lab._replace(cwd=project))
+    of_lenient = DROPPED if enforces_format(lab) else LOADS
+    facts = []
+    for label, _, name, _, expected in SKILL_CASES:
+        facts.append(Fact(f"skill with {label}", of_lenient if expected == LENIENT else expected,
+                          LOADS if name in of_plugin else DROPPED))
+        if expected == LENIENT:
+            facts.append(Fact(f"project's skill with {label}", LOADS, LOADS if name in of_project else DROPPED))
+    return facts + [Fact("description that the CLI shows for a project's skill without one", SKILL_BODY,
+                         of_project.get("untold", "none"))]
 
 
 def adding(lab: Lab, source: str) -> str:

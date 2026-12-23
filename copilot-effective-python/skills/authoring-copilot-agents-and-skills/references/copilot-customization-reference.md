@@ -1,6 +1,6 @@
 # Copilot customization reference
 
-Companion to `../SKILL.md`. Table entries marked **observed** were measured with Copilot CLI 1.0.86 and 1.0.89 in September 2026 and again with 1.0.95, 1.0.108 and 1.0.124 on 2026-12-23, using `scripts/probe_copilot_cli.py` and isolated `COPILOT_HOME` directories. All other entries come from the sources listed at the end; those about VS Code follow its pages of 2026-12-15. "Not documented" means no source describes the field on that surface. It does not mean the field is rejected.
+Companion to `../SKILL.md`. Table entries marked **observed** were measured with Copilot CLI 1.0.86 and 1.0.89 in September 2026 and again with 1.0.95, 1.0.108, 1.0.124 and 1.0.129 on 2026-12-23, using `scripts/probe_copilot_cli.py` and isolated `COPILOT_HOME` directories. All other entries come from the sources listed at the end; those about VS Code follow its pages of 2026-12-15. "Not documented" means no source describes the field on that surface. It does not mean the field is rejected.
 
 ## Discovery locations
 
@@ -19,7 +19,7 @@ Companion to `../SKILL.md`. Table entries marked **observed** were measured with
 - **Skills with the same name.** A project or personal skill hides a plugin's skill, without a message (**observed**). When two plugins have a skill `search`, the CLI lists both, as `<plugin>:search` (**observed**).
 - **More places for skills.** The CLI also reads `.github/skills/` in parent folders up to the root of the repository, in folders added with `--add-dir`, and the folders named in `COPILOT_SKILLS_DIRS` (**observed**). From 1.0.129, it reads `.copilot/skills/` in a trusted project (changelog).
 - **Cloud agent.** It does not load plugins.
-- **Depth of skills.** Skills belong one level below a skills folder (`skills/<name>/SKILL.md`), as the Agent Plugins specification requires. Copilot CLI 1.0.88+ also loads skills inside grouping folders such as `skills/group/<name>/SKILL.md` (**observed** in 1.0.89), and stops at the first `SKILL.md`, so a `SKILL.md` inside another skill's folder is ignored. Other surfaces may not find nested skills.
+- **Depth of skills.** Skills belong one level below a skills folder (`skills/<name>/SKILL.md`), as the Agent Plugins specification requires. Copilot CLI 1.0.88+ also loads skills inside grouping folders such as `skills/group/<name>/SKILL.md`, but 1.0.129 no longer does so for an Agent Plugins plugin, and prints no message (**observed**). The CLI stops at the first `SKILL.md`, so a `SKILL.md` inside another skill's folder is ignored. Other surfaces may not find nested skills.
 
 ## Agent frontmatter (`*.agent.md`)
 
@@ -90,16 +90,18 @@ The CLI always adds `skill` and `sql`. MCP tools are written `server/tool` or `s
 
 | Field | Agent Skills spec | Copilot CLI | VS Code |
 |---|---|---|---|
-| `name` | Required; 1-64 `[a-z0-9-]`; no leading, trailing, or double hyphen; equals directory | Over 64 characters: not loaded (**observed**; 1.0.89 lists it under "failed to load"). Name/directory mismatch still loads (**observed**) | Must equal the directory name; invalid names fail to load |
-| `description` | Required; 1-1024 characters | Over 1024: not loaded. Without one, the CLI shows the start of the skill's text instead (**observed**) | Required |
+| `name` | Required; 1-64 `[a-z0-9-]`; no leading, trailing, or double hyphen; equals directory | Over 64 characters: not loaded (**observed**; 1.0.89 lists it under "failed to load"). Name/directory mismatch still loads, except from a plugin (see below) | Must equal the directory name; invalid names fail to load |
+| `description` | Required; 1-1024 characters | Over 1024: not loaded. Without one, the CLI shows the start of the skill's text instead (**observed**), except from a plugin (see below) | Required |
 | `license` | Optional | Accepted (**observed**) | Not listed |
 | `compatibility` | Optional; at most 500 characters | Accepted (**observed**) | Not listed |
 | `metadata` | Optional string mapping | Accepted (**observed**) | Not listed |
-| `allowed-tools` | Experimental, space-separated | Pre-approves listed tools such as `shell` | Not listed |
+| `allowed-tools` | Experimental, space-separated | Pre-approves listed tools such as `shell`. `allowed-tools:` without a value keeps the skill from loading (**observed**) | Not listed |
 | `argument-hint` | — | Supported | Supported |
 | `user-invocable` | — | Users cannot call it with `/<name>` when false | Hides the slash command when false |
 | `disable-model-invocation` | — | Honored | Prevents automatic loading |
 | `context` | — | Not documented | `fork` runs the skill in a subagent, which returns only its result |
+
+**Skills in an Agent Plugins plugin.** Copilot CLI 1.0.129 enforces the specification there. It does not load a skill whose `name` differs from its directory, that has no `description`, or in which `license`, `compatibility` or `allowed-tools` is not text or `metadata` is not a mapping of names to text (quote numbers). `copilot skill list` names such skills under "failed to load". Fields that are not in this table, and `context`, only cause a warning there. 1.0.124 loads all these skills, and both versions load them from projects, personal folders and legacy plugins (**observed**).
 
 A `SKILL.md` with missing frontmatter, invalid YAML, or a duplicate key does not load (**observed**); an agent file with the same problems disappears without a message. The common YAML breaks are unquoted values that contain a colon followed by a space, as in `description: Use when: X`, or that start with a character YAML reserves, such as `` ` ``, `@`, `%`, or `-` followed by a space (**observed**). Always double-quote free text such as descriptions. A UTF-8 byte-order mark is accepted in `SKILL.md` (CLI 0.0.415+).
 
@@ -118,7 +120,7 @@ A `SKILL.md` with missing frontmatter, invalid YAML, or a duplicate key does not
 }
 ```
 
-- **Version.** `$schema` names the Agent Plugins version. Use 1.0.0, the only one that VS Code documents. Copilot CLI loads 1.1.0 in the same way (**observed**; official since 1.0.128). Version 1.1 adds the manifest fields `displayName`, `privacyPolicyUrl` and `termsOfServiceUrl`, and portable hooks in a root `hooks.json`. With any other version, the CLI loads nothing from the plugin and prints no message (**observed**). With any other address, it treats the plugin as a legacy one (**observed**).
+- **Version.** `$schema` names the Agent Plugins version. Use 1.0.0, the only one that VS Code documents. Copilot CLI loads 1.1.0 in the same way (**observed**; official since 1.0.128). Version 1.1 adds the manifest fields `displayName`, `privacyPolicyUrl` and `termsOfServiceUrl`, and portable hooks in a root `hooks.json`. With any other version, the CLI loads nothing from the plugin; 1.0.129 prints a warning, 1.0.124 does not (**observed**). With any other address, it treats the plugin as a legacy one (**observed**).
 - **Allowed fields.** Only `$schema`, `name`, `version`, `description`, `author` (`name`, `email`, `url`), `homepage`, `repository`, `license`, `keywords`, and `extensions` are allowed. Other fields are ignored, including `agents` and `skills`.
 - **Name rules.** The name uses lowercase letters, digits, `-`, and `.`. It starts and ends alphanumeric, with no `--` or `..`.
 - **Fixed locations.** Skills go in `skills/`; MCP servers in a root `mcp.json`. Its `$schema` must name the same version as the one in `plugin.json`, or none of its servers load (**observed** 1.0.124). Copilot-only components live under `com.github.copilot/`: `agents/`, `commands/`, `rules/`, `hooks/hooks.json`, `lsp.json`, and `extensions/` (CLI 1.0.79+). Since CLI 1.0.80 these are not read from the plugin root.
@@ -260,9 +262,10 @@ if __name__ == "__main__":
 | Every plugin agent missing, skills fine | `plugin.json` saved with a UTF-8 byte-order mark, in Copilot CLI before 1.0.107 | Save it as UTF-8 without a BOM |
 | `marketplace add` fails with `File not found: marketplace.json, …` | The marketplace file is inside the plugin's folder, not at the root of the repository | Move it to `.github/plugin/` at the root and point `source` at the plugin's folder |
 | A plugin's skill is missing, and the plugin's other skills are there | A project or personal skill has the same name | Rename one of them |
+| A plugin's skill stopped loading after an update of Copilot CLI | Newer versions enforce the specification for plugin skills | Run the validator; look for "failed to load" in `copilot skill list` |
 | A plugin skill loads but is never chosen when many skills are installed | Its description was left out of the prompt | Set `SKILL_CHAR_BUDGET`, or remove unused skills |
 | `No such agent: x` | Plugin agent selected without its namespace | Use `<plugin>:<id>` |
-| Skill missing from `/skills` | Name or description over its limit, missing frontmatter, invalid YAML, or a duplicate key | Run the validator; `copilot skill list` shows load failures in 1.0.89 |
+| Skill missing from `/skills` | Name or description over its limit, missing frontmatter, invalid YAML, or a duplicate key | Run the validator; `copilot skill list` shows load failures |
 | Agent cannot search files in the CLI | `tools` has no `search`, or has it without `Grep` and `Glob` in a CLI before 1.0.107 | Add the aliases; confirm with the probe |
 | Works in the CLI but not in the cloud agent | The plugin is not loaded there, or the body exceeds 30,000 characters | Commit copies under `.github/` on the default branch; shorten the body |
 | Helper script fails on some machines | Bare-path invocation, newer Python syntax, or third-party imports | Invoke it through `python3`; test on the oldest interpreter; use the standard library |

@@ -169,8 +169,8 @@ Examples of what changed:
   - The probe exited 0 when skills failed to load.
   - The Python-floor check depended on the running interpreter.
   - Description lengths were counted in code points instead of UTF-16 units.
-- **Tests.** `tests/` holds 86 tests and passes on all seven interpreters. The validator tests include a differential test of the built-in YAML parser against PyYAML, covering both accepted and rejected inputs; it ran and passed where PyYAML is installed.
-- **Copilot CLI observations.** These were made on CLI 1.0.86 and 1.0.89, in isolated `COPILOT_HOME` directories with the offline probe: a local stub model, no network, and no model quota. Two have changed since: 1.0.124 grants `grep` and `glob` for `search` alone, and it loads the agents of a plugin whose `plugin.json` has a byte-order mark. `tests/measure_copilot_cli.py` measures these observations again.
+- **Tests.** `tests/` holds 91 tests and passes on all seven interpreters. The validator tests include a differential test of the built-in YAML parser against PyYAML, covering both accepted and rejected inputs; it ran and passed where PyYAML is installed.
+- **Copilot CLI observations.** These were made on CLI 1.0.86 and 1.0.89, in isolated `COPILOT_HOME` directories with the offline probe: a local stub model, no network, and no model quota. Three have changed since: 1.0.124 grants `grep` and `glob` for `search` alone, and it loads the agents of a plugin whose `plugin.json` has a byte-order mark; 1.0.129 no longer loads an Agent Plugins plugin's skills from grouping folders. `tests/measure_copilot_cli.py` measures these observations again.
   - Agent loading:
     - An Agent Plugins 1.0 plugin loads agents only from `com.github.copilot/agents/`; a root `agents/` folder and an `agents` manifest field are ignored.
     - Plugin agents need the `<plugin>:<id>` name.
