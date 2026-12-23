@@ -149,7 +149,7 @@ Examples of what changed:
 - `unittest` aliases were removed in 3.12, and `Mock` assertion typos behave differently from 3.12.
 - mypy 2.x cannot target Python 3.9.
 
-`tests/test_version_claims.py` turns 117 of the skills' version claims into regression checks, each tagged with its chapter and item. It passes on all seven interpreters. Run it again with each new Python release.
+`tests/test_version_claims.py` turns 119 of the skills' version claims into regression checks, each tagged with its chapter and item. It passes on all seven interpreters. Run it again with each new Python release.
 
 ## Copilot authoring agent and skill
 
@@ -169,7 +169,7 @@ Examples of what changed:
   - The probe exited 0 when skills failed to load.
   - The Python-floor check depended on the running interpreter.
   - Description lengths were counted in code points instead of UTF-16 units.
-- **Tests.** `tests/` holds 67 tests and passes on all seven interpreters. The validator tests include a differential test of the built-in YAML parser against PyYAML, covering both accepted and rejected inputs; it ran and passed where PyYAML is installed.
+- **Tests.** `tests/` holds 86 tests and passes on all seven interpreters. The validator tests include a differential test of the built-in YAML parser against PyYAML, covering both accepted and rejected inputs; it ran and passed where PyYAML is installed.
 - **Copilot CLI observations.** These were made on CLI 1.0.86 and 1.0.89, in isolated `COPILOT_HOME` directories with the offline probe: a local stub model, no network, and no model quota. Two have changed since: 1.0.124 grants `grep` and `glob` for `search` alone, and it loads the agents of a plugin whose `plugin.json` has a byte-order mark. `tests/measure_copilot_cli.py` measures these observations again.
   - Agent loading:
     - An Agent Plugins 1.0 plugin loads agents only from `com.github.copilot/agents/`; a root `agents/` folder and an `agents` manifest field are ignored.
@@ -192,7 +192,7 @@ Examples of what changed:
 - **No real model sessions.** The probe uses a stub model, so it proves loading, tool resolution, and prompt assembly, not that a real model selects a skill or follows its guidance. Copilot quota was unavailable during this work. The agent runs for version 2.0.0 used Claude Sonnet, not Copilot. The second round used the new skill names: in 49 of 51 runs the agent picked at least one skill that fits the task, and in 2 it read none. Whether Copilot's models choose as well is untested; the descriptions, which Copilot matches against the request, did not change.
 - **Web tools untested.** Offline mode disables web tools, so the `web` alias was not observed.
 - **One platform.** Python probes ran only on macOS arm64. Linux- and Windows-specific claims, such as the `multiprocessing` start method, rest on CPython source and documentation.
-- **Python 3.15.** The compatibility review used 3.15.0rc2. The 117 claims in `tests/test_version_claims.py` also pass on 3.15.2; the review's other 3.15 results were not repeated on the final release.
+- **Python 3.15.** The compatibility review used 3.15.0rc2. The 119 claims in `tests/test_version_claims.py` also pass on 3.15.2; the review's other 3.15 results were not repeated on the final release.
 - **CPython only.** The claims were checked on CPython only, not other implementations.
 - **YAML subset.** The validator parses the subset of YAML used in frontmatter, including tags and block-scalar indentation indicators. It reports anchors, aliases, and nested inline sequences as unchecked warnings rather than guessing.
 - **Copilot changes quickly.** Two CLI releases shipped during this work. After upgrading, run `tests/measure_copilot_cli.py`, the probe, and the tests.
