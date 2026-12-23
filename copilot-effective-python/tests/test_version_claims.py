@@ -36,7 +36,7 @@ import unittest
 import unittest.mock
 import warnings
 import zipfile
-from typing import Callable, List, Tuple
+from typing import Callable, List, Optional, Tuple
 
 
 def compiles(source: str) -> bool:
@@ -323,6 +323,28 @@ def _metaclass_namespace_lacks_annotations() -> bool:
     return seen == [False]
 
 
+def _class_with_a_type_defined_later() -> Optional[type]:
+    """Return a class whose field type does not exist yet, or None where the class statement itself fails."""
+    source = "class Base:\n    a: int\nclass Order(Base):\n    buyer: Buyer\n    total: int\n"
+    namespace: dict = {}
+    # compiled apart because this file's own future import would turn the types into strings
+    code = compile(source, "<claim>", "exec", dont_inherit=True)
+    return None if raises(lambda: exec(code, namespace), NameError) else namespace["Order"]
+
+
+def _get_annotations_rejects_a_type_defined_later() -> bool:
+    cls = _class_with_a_type_defined_later()
+    return cls is not None and raises(lambda: inspect.get_annotations(cls), NameError)
+
+
+def _forwardref_format_reads_own_fields_in_order() -> bool:
+    cls = _class_with_a_type_defined_later()
+    if cls is None:
+        return False
+    import annotationlib
+    return list(inspect.get_annotations(cls, format=annotationlib.Format.FORWARDREF)) == ["buyer", "total"]
+
+
 def _semaphore_from_outside_the_loop_works() -> bool:
     return _runs("import asyncio\ns = asyncio.Semaphore(1)\nasync def use():\n    async with s:\n        await asyncio.sleep(0)\n"
                  "async def main():\n    await asyncio.gather(use(), use(), use())\nasyncio.run(main())")
@@ -406,6 +428,10 @@ CLAIMS: List[Tuple[str, str, str, Tuple[int, int], Callable[[], bool]]] = [
     ("08", "63/98", "__lazy_modules__ defers imports", (3, 15), _lazy_modules_defers_imports),
     ("08", "64", "__set_name__ errors propagate unwrapped", (3, 12), _set_name_error_unwrapped),
     ("08", "65", "inspect.get_annotations", (3, 10), lambda: hasattr(inspect, "get_annotations")),
+    ("08", "65", "get_annotations() raises while a field type is not defined", (3, 14),
+     _get_annotations_rejects_a_type_defined_later),
+    ("08", "65", "get_annotations(format=FORWARDREF) reads those fields", (3, 14),
+     _forwardref_format_reads_own_fields_in_order),
     ("08", "65", "metaclass namespace has no __annotations__", (3, 14), _metaclass_namespace_lacks_annotations),
     ("08", "notes", "entry_points(group=)", (3, 10), _entry_points_group),
     ("08", "notes", "entry_points() dict .get() removed", (3, 12), lambda: not hasattr(importlib.metadata.entry_points(), "get")),
