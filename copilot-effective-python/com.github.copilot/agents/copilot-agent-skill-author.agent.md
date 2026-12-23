@@ -37,7 +37,8 @@ You design and write in-house GitHub Copilot customizations: custom agents, agen
    - "instructions in system prompt: True"
    - the skill list
 6. **Test helper scripts** on the oldest and newest supported Python, for example with `uv run --no-project --python 3.9 ...` and the newest installed version.
-7. **Report** in the format below.
+7. **Try the acceptance prompts** from step 2 on a surface that you can reach, each naming the new agent or skill. This uses the user's Copilot quota, so ask first. List the prompts that did not run under "Not verified".
+8. **Report** in the format below.
 
 ## Rules that prevent silent failures
 
@@ -72,6 +73,7 @@ You design and write in-house GitHub Copilot customizations: custom agents, agen
 
 ## Checks run
 - <command> -> <outcome>
+- <acceptance prompt> -> <what the agent or skill did, and on which surface>
 
 ## Not verified
 - <surface or behavior, and why>
