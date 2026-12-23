@@ -1,6 +1,6 @@
 # Copilot customization reference
 
-Companion to `../SKILL.md`. Table entries marked **observed** were measured with Copilot CLI 1.0.86 and 1.0.89 in September 2026 and again with 1.0.95, 1.0.108 and 1.0.124 on 2026-12-23, using `scripts/probe_copilot_cli.py` and isolated `COPILOT_HOME` directories. All other entries come from the sources listed at the end. "Not documented" means no source describes the field on that surface. It does not mean the field is rejected.
+Companion to `../SKILL.md`. Table entries marked **observed** were measured with Copilot CLI 1.0.86 and 1.0.89 in September 2026 and again with 1.0.95, 1.0.108 and 1.0.124 on 2026-12-23, using `scripts/probe_copilot_cli.py` and isolated `COPILOT_HOME` directories. All other entries come from the sources listed at the end; those about VS Code follow its pages of 2026-12-15. "Not documented" means no source describes the field on that surface. It does not mean the field is rejected.
 
 ## Discovery locations
 
@@ -13,36 +13,61 @@ Companion to `../SKILL.md`. Table entries marked **observed** were measured with
 | Legacy plugin (no `$schema`) | `agents/` or the manifest `agents` field | `skills/` or the `skills` field | CLI, VS Code |
 | Organization or enterprise | `agents/` in the org `.github` or `.github-private` repository | per repository | cloud agent; CLI lists them as remote agents |
 
-- Agent precedence in the CLI is first-found-wins, in this order: `~/.copilot/agents`, project `.github/agents`, parent folders, `.claude/agents`, plugins by install order, then remote organization and enterprise agents.
-- Agents are deduplicated by ID, which is the file name without `.agent.md`.
-- Plugin components are namespaced. Select plugin agents as `<plugin>:<id>`; a bare ID fails with "No such agent" (**observed**).
-- The cloud agent does not load plugins.
-- Skills belong one level below a skills folder (`skills/<name>/SKILL.md`), as the Agent Plugins specification requires. Copilot CLI 1.0.88+ also loads skills inside grouping folders such as `skills/group/<name>/SKILL.md` (**observed** in 1.0.89), and stops at the first `SKILL.md`, so a `SKILL.md` inside another skill's folder is ignored. Other surfaces may not find nested skills.
+- **Agent order.** When agents share an ID, the CLI uses the first one it finds: in `~/.copilot/agents`, then `.github/agents`, then `.claude/agents` (both from the working directory up to the root of the repository), then folders added with `--add-dir`, plugins, and the organization or enterprise.
+- **Agent ID.** The ID is the file name without `.agent.md`. Subfolders become part of it: `.github/agents/team/reviewer.agent.md` is `team--reviewer` (**observed**). A plugin's agents must lie directly in its agents folder; the CLI does not load those in subfolders and prints no message (**observed**).
+- **Starting an agent.** Select plugin agents as `<plugin>:<id>`; a bare ID fails with "No such agent" (**observed**). `--agent` also accepts the `name` of a project's agent, but not that of a plugin's agent (**observed**).
+- **Skills with the same name.** A project or personal skill hides a plugin's skill, without a message (**observed**). When two plugins have a skill `search`, the CLI lists both, as `<plugin>:search` (**observed**).
+- **More places for skills.** The CLI also reads `.github/skills/` in parent folders up to the root of the repository, in folders added with `--add-dir`, and the folders named in `COPILOT_SKILLS_DIRS` (**observed**). From 1.0.129, it reads `.copilot/skills/` in a trusted project (changelog).
+- **Cloud agent.** It does not load plugins.
+- **Depth of skills.** Skills belong one level below a skills folder (`skills/<name>/SKILL.md`), as the Agent Plugins specification requires. Copilot CLI 1.0.88+ also loads skills inside grouping folders such as `skills/group/<name>/SKILL.md` (**observed** in 1.0.89), and stops at the first `SKILL.md`, so a `SKILL.md` inside another skill's folder is ignored. Other surfaces may not find nested skills.
 
 ## Agent frontmatter (`*.agent.md`)
 
+In VS Code, the user selects the *harness* that runs an agent, such as **Copilot** or **Local**. The harness decides which fields take effect.
+
 | Field | Type | Copilot CLI | VS Code and IDEs | Cloud agent |
 |---|---|---|---|---|
-| `description` | string, required | Agent skipped without it, with no message (**observed**) | Required; shown as placeholder text | Required |
-| `name` | string | Display label only; ID comes from file name | Display name; defaults to file name | Display name |
-| `tools` | list or comma-separated string | Aliases mapped (see below); unknown names ignored | Tool or tool-set names; unavailable ones ignored | Aliases mapped |
+| `description` | string, required | Agent skipped without it, with no message (**observed**) | Required in the Copilot harness | Required |
+| `name` | string | Display name; the ID comes from the file name | Display name; defaults to file name | Display name |
+| `tools` | list or comma-separated string | Aliases mapped (see below); unknown names ignored | Names depend on the harness; unavailable ones ignored | Aliases mapped |
 | `model` | string or ordered list | Tried in order (1.0.83+); unavailable model falls back to the default (**observed**), with a warning (**observed** 1.0.124) | Single or prioritized list | Documented; reported as ignored by some sources |
-| `target` | `vscode` or `github-copilot` | Not documented | Restricts the agent to that environment | Restricts the agent to that environment |
+| `target` | `vscode` or `github-copilot` | Ignored (**observed**) | Only selects the rules by which the editor checks the file | Names the environment that the agent is for; without it, both |
 | `disable-model-invocation` | boolean | Agent is not offered for automatic delegation | Not available as a subagent | Not chosen automatically |
 | `user-invocable` | boolean | Hidden from the `/agent` picker when false (changelog 0.0.412) | Hidden from the agent picker when false | Cannot be selected manually when false |
 | `infer` | boolean | Retired | Deprecated | Retired; use the two fields above |
-| `mcp-servers` | mapping | Supported; plugin agents expand `${PLUGIN_ROOT}` | Not used | Supported |
-| `metadata` | string mapping | Not documented | Not used | Supported |
-| `handoffs` | list of `{label, agent, prompt?, send?}` | Not documented | Supported (VS Code 1.106+) | Not supported |
-| `argument-hint` | string | Not documented | Supported | Not supported |
-| `agents` | list of agent names | Not documented | Subagents this agent may call | Not documented |
-| `include-custom-instructions` | boolean | 1.0.86+: loads `AGENTS.md` and `copilot-instructions.md` into the agent | Not documented | Not documented |
-| `model-policy` | `required` | 1.0.83+: keeps model changes on the `model` list | Not documented | Not documented |
-| `reasoning-effort` | `none`…`max` | 1.0.88+ | Not documented | Not documented |
-| `deferred-tool-loading` | boolean | 1.0.79+ (plugin agents) | Not documented | Not documented |
-| `skills` | list of skill names | 1.0.22+: loads the named skills' text when the agent starts. An unknown name is ignored, in 1.0.108 and 1.0.124 with a warning. Any value other than a list of names, including an empty `skills:`, keeps the agent from loading (**observed**) | Not documented | Not documented |
+| `mcp-servers` | mapping | Supported (see below); plugin agents expand `${PLUGIN_ROOT}` | Checked by the editor, but not passed to the agent | Supported |
+| `metadata` | string mapping | Ignored (**observed**) | Not used | Supported |
+| `handoffs` | list of `{label, agent, prompt, send?, model?}` | Ignored (**observed**) | Local harness; Copilot harness with `chat.agentHost.handoffs.enabled` | Not supported |
+| `argument-hint` | string | Ignored (**observed**) | Local harness only | Not supported |
+| `agents` | list of agent names | Ignored (**observed**) | Local harness only: subagents this agent may call | Not documented |
+| `advancedOptions` | mapping | Ignored (**observed**) | Local harness only | Not documented |
+| `hooks` | mapping of events to lists of hooks | Run in 1.0.108 and 1.0.124, not in 1.0.95. A project's agent needs a trusted folder; otherwise its hooks are skipped without a message (**observed**) | Supported, also for plugin agents | Not documented |
+| `github` | mapping with `toolsets` and `permissions` | Accepted (**observed**); effect not tested | Checked by the editor, but not passed to the agent | Not documented |
+| `include-custom-instructions` | boolean | 1.0.86+: loads `AGENTS.md` and `copilot-instructions.md` into the agent | Not passed to the agent | Not documented |
+| `model-policy` | `preferred` (default) or `required` | 1.0.83+: `required` keeps model changes on the `model` list | Applies to the agent that is selected in the chat | Not documented |
+| `reasoning-effort` | `none`…`max` | 1.0.88+ | Effort at the start, if the model supports it | Not documented |
+| `deferred-tool-loading` | boolean | 1.0.79+ (plugin agents) | Not passed to the agent | Not documented |
+| `strict-tools-list` | boolean | Accepted; the agent still gets `skill` and `sql` (**observed**) | Not passed to the agent | Not documented |
+| `skills` | list of skill names | 1.0.22+: loads the named skills' text when the agent starts. An unknown name is ignored, in 1.0.108 and 1.0.124 with a warning. Any value other than a list of names, including an empty `skills:`, keeps the agent from loading (**observed**) | Copilot harness only | Not documented |
 
-The cloud agent limits the Markdown body to 30,000 characters. Unknown fields produce a CLI warning but do not block loading.
+The cloud agent limits the Markdown body to 30,000 characters.
+
+- **Wrong values.** The CLI checks the fields that it knows. A wrong or missing value, such as `infer: "yes"`, an empty `model:`, or an unknown `model-policy`, keeps the agent from loading, and no message says so (**observed**). The validator reports these.
+- **Unknown fields.** They do not block loading. For them, and for the fields that the table calls ignored, the CLI prints `unknown field ignored` (**observed** 1.0.108 and 1.0.124; 1.0.95 prints nothing). `models`, `modelPolicy`, and `reasoningEffort`, as GitHub's CLI command reference spells them, are ignored as well (**observed** 1.0.108 and 1.0.124). Write `model` with a list, `model-policy`, and `reasoning-effort`.
+- **`mcp-servers`.** Each entry needs all the keys shown here. If one is missing, the whole agent does not load, and no message says so (**observed**). `type` is `local` or `stdio` for a command and may be left out there; it is `http` or `sse` for an address. `tools: ["*"]` stands for all tools of the server. The values in `env` and `headers` are strings, so quote numbers.
+
+```yaml
+mcp-servers:
+  docs:
+    type: local
+    command: npx
+    args: ["-y", "docs-server"]
+    tools: ["*"]
+  tickets:
+    type: http
+    url: "https://mcp.example.com"
+    tools: ["search", "read"]
+```
 
 ### Tool aliases
 
@@ -66,14 +91,15 @@ The CLI always adds `skill` and `sql`. MCP tools are written `server/tool` or `s
 | Field | Agent Skills spec | Copilot CLI | VS Code |
 |---|---|---|---|
 | `name` | Required; 1-64 `[a-z0-9-]`; no leading, trailing, or double hyphen; equals directory | Over 64 characters: not loaded (**observed**; 1.0.89 lists it under "failed to load"). Name/directory mismatch still loads (**observed**) | Must equal the directory name; invalid names fail to load |
-| `description` | Required; 1-1024 characters | Over 1024: not loaded (**observed**) | Required |
+| `description` | Required; 1-1024 characters | Over 1024: not loaded. Without one, the CLI shows the start of the skill's text instead (**observed**) | Required |
 | `license` | Optional | Accepted (**observed**) | Not listed |
 | `compatibility` | Optional; at most 500 characters | Accepted (**observed**) | Not listed |
 | `metadata` | Optional string mapping | Accepted (**observed**) | Not listed |
 | `allowed-tools` | Experimental, space-separated | Pre-approves listed tools such as `shell` | Not listed |
 | `argument-hint` | — | Supported | Supported |
-| `user-invocable` | — | Not documented | Hides the slash command when false |
+| `user-invocable` | — | Users cannot call it with `/<name>` when false | Hides the slash command when false |
 | `disable-model-invocation` | — | Honored | Prevents automatic loading |
+| `context` | — | Not documented | `fork` runs the skill in a subagent, which returns only its result |
 
 A `SKILL.md` with missing frontmatter, invalid YAML, or a duplicate key does not load (**observed**); an agent file with the same problems disappears without a message. The common YAML breaks are unquoted values that contain a colon followed by a space, as in `description: Use when: X`, or that start with a character YAML reserves, such as `` ` ``, `@`, `%`, or `-` followed by a space (**observed**). Always double-quote free text such as descriptions. A UTF-8 byte-order mark is accepted in `SKILL.md` (CLI 0.0.415+).
 
@@ -126,7 +152,7 @@ Copilot CLI writes a list of skills into every prompt: project skills first, the
 | Surface | Install | Invoke |
 |---|---|---|
 | Copilot CLI | `copilot plugin marketplace add /absolute/path` (or `./name` from 1.0.110; `owner/repo` is read as a GitHub repository), then `copilot plugin install <plugin>@<marketplace>`; or `copilot --plugin-dir <dir>` for one session | `/agent` or `copilot --agent <plugin>:<id> -p "..."`; skills through `/skills` or by name in a prompt |
-| VS Code | Add the repository to `chat.plugins.marketplaces` and install it from the Extensions view (`@agentPlugins`), or list a local folder in `chat.pluginLocations` | Agent picker in Chat; skills as `/<skill-name>` or chosen automatically |
+| VS Code | Run **Chat: Install Plugin from Source** and enter a Git address or a local folder; or add the repository to `chat.plugins.marketplaces` (experimental) and install the plugin on the **Plugins** page of **Chat: Open Customizations**. Plugins that the CLI installed appear there too. `chat.pluginLocations` (experimental) registers a folder without installing it | Agent picker in Chat; a plugin's skill as `/<plugin>:<skill>`, any other as `/<skill>`, or chosen automatically |
 | Cloud agent | Commit to `.github/agents/` and `.github/skills/` on the default branch | Agent picker when starting a task or assigning an issue |
 
 For the cloud agent, copies placed in the plugin repository's own `.github/` folders serve only that repository. Copy them into each target repository instead, or put agents in the organization's `.github` or `.github-private` repository; skills stay per repository. A local marketplace loads live from disk, so edits apply in the next session. In `-p` mode, helper scripts that live in a plugin folder outside the working directory may need `--add-dir <plugin-dir>` before the CLI allows them.
@@ -230,9 +256,10 @@ if __name__ == "__main__":
 
 | Symptom | Likely cause | Fix |
 |---|---|---|
-| Agent missing from `/agent` | No `description`, invalid YAML (often an unquoted description), or a root `agents/` folder in an Agent Plugins 1.0 plugin | Run the validator; double-quote descriptions; move agents to `com.github.copilot/agents/` |
+| Agent missing from `/agent` | No `description`, invalid YAML (often an unquoted description), a wrong value in a field, an incomplete `mcp-servers` entry, or a file in the wrong place: a root `agents/` folder in an Agent Plugins plugin, or a subfolder of a plugin's agents folder | Run the validator; double-quote descriptions; put a plugin's agents directly in `com.github.copilot/agents/` |
 | Every plugin agent missing, skills fine | `plugin.json` saved with a UTF-8 byte-order mark, in Copilot CLI before 1.0.107 | Save it as UTF-8 without a BOM |
 | `marketplace add` fails with `File not found: marketplace.json, …` | The marketplace file is inside the plugin's folder, not at the root of the repository | Move it to `.github/plugin/` at the root and point `source` at the plugin's folder |
+| A plugin's skill is missing, and the plugin's other skills are there | A project or personal skill has the same name | Rename one of them |
 | A plugin skill loads but is never chosen when many skills are installed | Its description was left out of the prompt | Set `SKILL_CHAR_BUDGET`, or remove unused skills |
 | `No such agent: x` | Plugin agent selected without its namespace | Use `<plugin>:<id>` |
 | Skill missing from `/skills` | Name or description over its limit, missing frontmatter, invalid YAML, or a duplicate key | Run the validator; `copilot skill list` shows load failures in 1.0.89 |
@@ -256,15 +283,16 @@ Run the validator under the oldest supported Python as well: a newer interpreter
 ## Sources
 
 - [GitHub, custom agents configuration](https://docs.github.com/en/copilot/reference/custom-agents-configuration)
-- [GitHub, CLI plugin reference](https://docs.github.com/en/copilot/reference/cli-plugin-reference)
+- [GitHub, CLI command reference](https://docs.github.com/en/copilot/reference/copilot-cli-reference/cli-command-reference): fields and locations of agents and skills
+- [GitHub, CLI plugin reference](https://docs.github.com/en/copilot/reference/copilot-cli-reference/cli-plugin-reference)
 - [GitHub, creating custom agents for the cloud agent](https://docs.github.com/en/copilot/how-tos/copilot-on-github/customize-copilot/customize-cloud-agent/create-custom-agents)
 - [GitHub, adding agent skills](https://docs.github.com/en/copilot/how-tos/copilot-on-github/customize-copilot/customize-cloud-agent/add-skills)
 - [GitHub, organization custom agents](https://docs.github.com/en/copilot/how-tos/administer-copilot/manage-for-organization/prepare-for-custom-agents)
 - [GitHub, repository custom instructions](https://docs.github.com/en/copilot/how-tos/copilot-on-github/customize-copilot/add-custom-instructions/add-repository-instructions)
 - [Copilot CLI changelog](https://github.com/github/copilot-cli/blob/main/changelog.md)
-- [VS Code, custom agents](https://code.visualstudio.com/docs/copilot/customization/custom-agents)
-- [VS Code, agent plugins](https://code.visualstudio.com/docs/copilot/customization/agent-plugins)
-- [VS Code, agent skills](https://code.visualstudio.com/docs/agent-customization/agent-skills)
+- VS Code, [custom agents](https://code.visualstudio.com/docs/agent-customization/custom-agents) and their [file reference](https://code.visualstudio.com/docs/agents/reference/custom-agent-file-reference)
+- VS Code, [agent plugins](https://code.visualstudio.com/docs/agent-customization/agent-plugins) and their [authoring reference](https://code.visualstudio.com/docs/agents/reference/agent-plugin-reference)
+- VS Code, [agent skills](https://code.visualstudio.com/docs/agent-customization/agent-skills) and their [reference](https://code.visualstudio.com/docs/agents/reference/agent-skills-reference)
 - [Agent Skills specification](https://agentskills.io/specification)
 - [Agent Plugins specification](https://agent-plugins.org/specification)
 - [Agent authoring rules used by github/awesome-copilot](https://github.com/github/awesome-copilot/blob/main/instructions/agents.instructions.md)

@@ -231,11 +231,14 @@ def alias_facts(lab: Lab) -> List[Fact]:
         granted[alias] = tool_names(run_agent(lab, plugin, alias.lower()).request)
     add_agent(plugin, "omitted", 'description: "x"')
     everything = tool_names(run_agent(lab, plugin, "omitted").request)
+    add_agent(plugin, "strict", 'description: "x"\ntools: ["read"]\nstrict-tools-list: true')
     always = set.intersection(*granted.values())
     missing = {"fetch_copilot_cli_documentation"}.union(*granted.values()) - everything
     facts = [Fact(f"alias {alias}", tools, listing(granted[alias] - always))
              for alias, tools in ALIAS_TOOLS.items()]
     return facts + [Fact("tools of every agent", "skill, sql", listing(always)),
+                    Fact("tools of an agent with read and strict-tools-list", "skill, sql, view",
+                         listing(tool_names(run_agent(lab, plugin, "strict").request))),
                     Fact("agent without a tools field", "gets every tool",
                          f"lacks {listing(missing)}" if missing else "gets every tool")]
 
@@ -326,6 +329,31 @@ def name_facts(lab: Lab) -> List[Fact]:
              agent_outcome(here, first, "in-subfolder", "first:team--in-subfolder")),
         Fact("a skill name that two plugins share", "first:search, second:search", of_plugins),
         Fact("the same name when the project has it too", "search", sharing()),
+    ]
+
+
+def hook_facts(lab: Lab) -> List[Fact]:
+    """Measure when the hooks in an agent's frontmatter run."""
+    project, home, mark = lab.work / "hooks-project", lab.work / "hooks-home", lab.work / "hook-ran"
+    here = lab._replace(env=dict(lab.env, COPILOT_HOME=str(home)), cwd=project)
+    plugin = make_plugin(lab.work / "hooks-fixture")
+    hook = f"""{{type: command, command: 'echo ran > "{mark}"'}}"""
+    frontmatter = f'description: "x"\nhooks:\n  SessionStart:\n    - {hook}'
+    add_agent(plugin, "hooked", frontmatter)
+    add_agent(project, "hooked", frontmatter, folder=".github/agents")
+
+    def outcome(agent: str) -> str:
+        if mark.exists():
+            mark.unlink()
+        run_agent(here, plugin, "hooked", agent)
+        return "runs" if mark.exists() else "does not run"
+
+    untrusted = outcome("hooked")
+    write(home / "config.json", json.dumps({"trustedFolders": [str(project.resolve())]}))
+    return [
+        Fact("hook of a plugin's agent", "runs", outcome("hooks-fixture:hooked")),
+        Fact("hook of a project's agent in a folder that is not trusted", "does not run", untrusted),
+        Fact("hook of a project's agent in a trusted folder", "runs", outcome("hooked")),
     ]
 
 
@@ -483,8 +511,8 @@ def measure(copilot: str, work: Path) -> List[Fact]:
     lab = Lab(copilot, isolated_env(work, server.server_address[1]), work, work / "project", requests)
     lab.cwd.mkdir(parents=True)
     try:
-        return (alias_facts(lab) + schema_facts(lab) + agent_facts(lab) + name_facts(lab) + skill_facts(lab)
-                + skill_place_facts(lab) + marketplace_facts(lab) + skill_list_facts(lab))
+        return (alias_facts(lab) + schema_facts(lab) + agent_facts(lab) + name_facts(lab) + hook_facts(lab)
+                + skill_facts(lab) + skill_place_facts(lab) + marketplace_facts(lab) + skill_list_facts(lab))
     finally:
         server.shutdown()
         server.server_close()
