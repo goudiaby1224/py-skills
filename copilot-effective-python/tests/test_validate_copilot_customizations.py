@@ -27,7 +27,10 @@ vcc = importlib.util.module_from_spec(_spec)
 sys.modules[_spec.name] = vcc
 _spec.loader.exec_module(vcc)
 
-AP1 = vcc.AP1_SCHEMA
+AP1 = "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json"
+AP1_1 = "https://agent-plugins.org/schemas/1.1.0/plugin.schema.json"
+AP1_MCP = "https://agent-plugins.org/schemas/1.0.0/mcp.schema.json"
+AP1_1_MCP = "https://agent-plugins.org/schemas/1.1.0/mcp.schema.json"
 GOOD_DESCRIPTION = "Use when testing the validator against a realistic skill description."
 
 
@@ -428,14 +431,57 @@ class PluginTests(ValidatorCase):
         plugin = self.make_plugin({"name": "legacy-demo"})
         write(plugin / "com.github.copilot" / "agents" / "x.agent.md", agent_md("description: x"))
         self.assertFinding(self.run_validator(plugin), "WARNING", "legacy manifests load agents")
-        other = self.root / "other"
-        write(other / "plugin.json", json.dumps({"$schema": "https://agent-plugins.org/schemas/9.9.9/plugin.schema.json",
-                                                 "name": "other"}))
-        self.assertFinding(self.run_validator(other), "WARNING", "unrecognized $schema")
+        for schema in ("https://example.com/plugin.schema.json", AP1.replace("https", "http"), AP1 + "/", AP1_MCP, 7):
+            with self.subTest(schema=schema):
+                self.make_plugin({"$schema": schema, "name": "other"})
+                self.assertFinding(self.run_validator(plugin), "WARNING", "unrecognized $schema")
+
+    def test_agent_plugins_1_1(self) -> None:
+        plugin = self.make_plugin({"$schema": AP1_1, "name": "demo", "displayName": "Demo",
+                                   "privacyPolicyUrl": "https://example.com", "termsOfServiceUrl": "https://example.com"})
+        write(plugin / "com.github.copilot" / "agents" / "helper.agent.md", agent_md("description: x"))
+        write(plugin / "hooks.json", "{}")  # a portable component since 1.1
+        findings = self.run_validator(plugin)
+        self.assertEqual([f for f in findings if f.level != "INFO"], [])
+        self.assertFinding(findings, "INFO", "VS Code documents only Agent Plugins 1.0")
+        self.assertEqual(self.counts["agents"], 1)
+
+    def test_text_fields_must_be_text(self) -> None:
+        for field in ("version", "displayName", "privacyPolicyUrl", "termsOfServiceUrl"):
+            with self.subTest(field=field):
+                plugin = self.make_plugin({"$schema": AP1_1, "name": "demo", field: 7})
+                self.assertFinding(self.run_validator(plugin), "ERROR", f"{field} must be a string")
+
+    def test_fields_and_hooks_of_1_1_do_not_count_in_1_0(self) -> None:
+        plugin = self.make_plugin({"$schema": AP1, "name": "demo", "displayName": "Demo"})
+        write(plugin / "hooks.json", "{}")
+        findings = self.run_validator(plugin)
+        self.assertFinding(findings, "ERROR", "field 'displayName' is not allowed")
+        self.assertFinding(findings, "WARNING", "it is ignored at the root")
+
+    def test_unknown_agent_plugins_version_is_an_error(self) -> None:
+        for version in ("9.9.9", "1.1"):
+            with self.subTest(version=version):
+                plugin = self.make_plugin({"$schema": AP1.replace("1.0.0", version), "name": "demo"})
+                write(plugin / "com.github.copilot" / "agents" / "helper.agent.md", agent_md("description: x"))
+                findings = self.run_validator(plugin)
+                self.assertFinding(findings, "ERROR", "loads nothing from this plugin")
+                self.assertEqual([f for f in findings if "legacy" in f.message], [])
+                self.assertEqual(self.counts["agents"], 1)
+
+    def test_mcp_json_needs_the_version_of_plugin_json(self) -> None:
+        servers = {"s": {"type": "stdio", "command": "tool"}}
+        for plugin_schema, right, wrong in ((AP1, AP1_MCP, AP1_1_MCP), (AP1_1, AP1_1_MCP, AP1_MCP)):
+            with self.subTest(plugin_schema=plugin_schema):
+                plugin = self.make_plugin({"$schema": plugin_schema, "name": "demo"})
+                write(plugin / "mcp.json", json.dumps({"$schema": right, "mcpServers": servers}))
+                self.assertNoErrors(self.run_validator(plugin))
+                write(plugin / "mcp.json", json.dumps({"$schema": wrong, "mcpServers": servers}))
+                self.assertFinding(self.run_validator(plugin), "ERROR", right)
 
     def test_mcp_json(self) -> None:
         plugin = self.make_plugin()
-        write(plugin / "mcp.json", json.dumps({"$schema": vcc.AP1_MCP_SCHEMA, "mcpServers": {
+        write(plugin / "mcp.json", json.dumps({"$schema": AP1_MCP, "mcpServers": {
             "s": {"type": "stdio", "command": "../escape"},
             "h": {"type": "streamable-http", "url": "http://example.com"}}}))
         findings = self.run_validator(plugin)

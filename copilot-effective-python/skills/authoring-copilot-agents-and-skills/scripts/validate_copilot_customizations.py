@@ -2,7 +2,7 @@
 """Validate GitHub Copilot custom agents, agent skills, plugins, and marketplaces.
 
 Standard library only; runs on Python 3.9 and newer. The checks encode the
-Agent Skills specification, the Agent Plugins 1.0 manifest schema, GitHub's
+Agent Skills specification, the Agent Plugins 1.0 and 1.1 manifest schemas, GitHub's
 custom-agent reference, and behavior observed in Copilot CLI 1.0.95, 1.0.108 and
 1.0.124 (a malformed agent disappears without a message; a malformed skill does not load).
 
@@ -30,9 +30,12 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Set, Tuple
 
 AP1_SCHEMA = "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json"
-AP1_MCP_SCHEMA = "https://agent-plugins.org/schemas/1.0.0/mcp.schema.json"
+AP_SCHEMA = re.compile(r"https://agent-plugins\.org/schemas/(.*)/plugin\.schema\.json")
 AP1_KEYS = {"$schema", "name", "version", "description", "author", "homepage",
             "repository", "license", "keywords", "extensions"}
+# The manifest fields of each Agent Plugins version that Copilot CLI knows.
+AP_VERSION_KEYS = {"1.0.0": AP1_KEYS,
+                   "1.1.0": AP1_KEYS | {"displayName", "privacyPolicyUrl", "termsOfServiceUrl"}}
 LEGACY_KEYS = {"name", "version", "description", "author", "homepage", "repository",
                "license", "keywords", "agents", "skills", "commands", "hooks",
                "mcpServers", "lspServers", "extensions", "category", "tags"}
@@ -1129,8 +1132,9 @@ class Validator:
             if data is not None:
                 self.error(manifest, "plugin.json must contain a JSON object")
             return None
-        if data.get("$schema") == AP1_SCHEMA:
-            skills_dirs, agents_dirs = self._ap1_layout(root, manifest, data)
+        agent_plugins = AP_SCHEMA.fullmatch(str(data.get("$schema")))
+        if agent_plugins:
+            skills_dirs, agents_dirs = self._ap_layout(root, manifest, data, version=agent_plugins.group(1))
         else:
             skills_dirs, agents_dirs = self._legacy_layout(root, manifest, data)
         for skills in skills_dirs:
@@ -1141,25 +1145,31 @@ class Validator:
                 self.validate_agents_dir(agents, require_suffix=True)
         return data
 
-    def _ap1_layout(self, root: Path, manifest: Path, data: Dict[str, Any]) -> Tuple[List[Path], List[Path]]:
-        """Check an Agent Plugins 1.0 plugin's manifest and layout; return its skills and agents folders."""
-        self._check_ap1_manifest(manifest, data)
+    def _ap_layout(self, root: Path, manifest: Path, data: Dict[str, Any],
+                   version: str) -> Tuple[List[Path], List[Path]]:
+        """Check an Agent Plugins plugin's manifest and layout; return its skills and agents folders."""
+        if version in AP_VERSION_KEYS:
+            self._check_ap_manifest(manifest, data, version)
+        else:
+            self.error(manifest, f"Copilot CLI does not know Agent Plugins version {version!r}: it loads "
+                                 "nothing from this plugin and prints no message. Use " + AP1_SCHEMA)
         legacy_agents = root / "agents"
         if legacy_agents.is_dir() and any(legacy_agents.glob("*.md")):
-            self.error(legacy_agents, "Agent Plugins 1.0 manifests load agents only from "
+            self.error(legacy_agents, "Agent Plugins manifests load agents only from "
                                       "com.github.copilot/agents/; these files are ignored")
-        for name in ("commands", "rules", "hooks", "hooks.json", "lsp.json"):
+        portable_hooks = version != "1.0.0"  # since 1.1, hooks.json at the root is a component of its own
+        for name in ("commands", "rules", "lsp.json") + (() if portable_hooks else ("hooks", "hooks.json")):
             if (root / name).exists():
-                self.warning(root / name, "Agent Plugins 1.0 reads this component only under "
+                self.warning(root / name, "Agent Plugins manifests read this component only under "
                                           "com.github.copilot/; it is ignored at the root")
         if (root / ".mcp.json").exists():
-            self.warning(root / ".mcp.json", "Agent Plugins 1.0 uses a root mcp.json with its "
+            self.warning(root / ".mcp.json", "Agent Plugins manifests use a root mcp.json with its "
                                              "own $schema; .mcp.json is ignored")
         if (root / "SKILL.md").exists():
-            self.warning(root / "SKILL.md", "Agent Plugins 1.0 has no root SKILL.md fallback; "
+            self.warning(root / "SKILL.md", "Agent Plugins manifests have no root SKILL.md fallback; "
                                             "put skills under skills/<name>/SKILL.md")
         if (root / "mcp.json").is_file():
-            self._check_ap1_mcp(root / "mcp.json")
+            self._check_ap_mcp(root / "mcp.json", version)
         return [root / "skills"], [root / "com.github.copilot" / "agents"]
 
     def _legacy_layout(self, root: Path, manifest: Path, data: Dict[str, Any]) -> Tuple[List[Path], List[Path]]:
@@ -1181,9 +1191,12 @@ class Validator:
         values = value if isinstance(value, list) else [value]
         return [root / str(v) for v in values if isinstance(v, str)]
 
-    def _check_ap1_manifest(self, manifest: Path, data: Dict[str, Any]) -> None:
-        for key in sorted(set(data) - AP1_KEYS):
-            self.error(manifest, f"field {key!r} is not allowed by the closed Agent Plugins 1.0 "
+    def _check_ap_manifest(self, manifest: Path, data: Dict[str, Any], version: str) -> None:
+        if version != "1.0.0":
+            self.info(manifest, f"Copilot CLI loads Agent Plugins {version}, but VS Code documents only "
+                                "Agent Plugins 1.0 (December 2026)")
+        for key in sorted(set(data) - AP_VERSION_KEYS[version]):
+            self.error(manifest, f"field {key!r} is not allowed by the closed Agent Plugins {version} "
                                  "schema; Copilot ignores it (components use fixed locations)")
         name = data.get("name")
         if not isinstance(name, str) or not name:
@@ -1191,7 +1204,8 @@ class Validator:
         elif len(name) > 64 or not AP1_PLUGIN_NAME.match(name):
             self.error(manifest, f"name {name!r} must be 1-64 lowercase letters, digits, '-' or '.', "
                                  "start and end alphanumeric, with no '--' or '..'")
-        for key in ("version", "description", "homepage", "repository", "license"):
+        for key in ("version", "displayName", "description", "homepage", "repository", "license",
+                    "privacyPolicyUrl", "termsOfServiceUrl"):
             if key in data and not isinstance(data[key], str):
                 self.error(manifest, f"{key} must be a string")
         author = data.get("author")
@@ -1215,14 +1229,15 @@ class Validator:
         for key in sorted(set(data) - LEGACY_KEYS - {"$schema"}):
             self.warning(manifest, f"unknown plugin.json field {key!r}")
 
-    def _check_ap1_mcp(self, path: Path) -> None:
+    def _check_ap_mcp(self, path: Path, version: str) -> None:
         data = self._load_json(path)
         if data is None:
             return
-        if not isinstance(data, dict) or data.get("$schema") != AP1_MCP_SCHEMA or \
+        schema = f"https://agent-plugins.org/schemas/{version}/mcp.schema.json"
+        if not isinstance(data, dict) or data.get("$schema") != schema or \
                 not isinstance(data.get("mcpServers"), dict) or set(data) - {"$schema", "mcpServers"}:
-            self.error(path, "mcp.json must contain only $schema (" + AP1_MCP_SCHEMA + ") and an "
-                             "mcpServers object")
+            self.error(path, f"mcp.json must contain only $schema ({schema}, the version of plugin.json) "
+                             "and an mcpServers object; otherwise Copilot loads none of its servers")
             return
         for name, server in data["mcpServers"].items():
             kind = server.get("type") if isinstance(server, dict) else None

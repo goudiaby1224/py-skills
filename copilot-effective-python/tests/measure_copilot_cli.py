@@ -38,6 +38,7 @@ sys.modules[_spec.name] = probe
 _spec.loader.exec_module(probe)
 
 SCHEMA = "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json"
+MCP_SCHEMA = "https://agent-plugins.org/schemas/1.0.0/mcp.schema.json"
 TIMEOUT = 240  # seconds for one CLI call
 SKILL_BODY = "This sentence stands only in the body of a fixture skill."
 USUAL_LINES = (probe.REPLY, "Changes", "Duration", "Tokens", "Resume")  # the stub's answer and the CLI's summary
@@ -55,6 +56,12 @@ ALIAS_TOOLS = {  # what each alias grants besides the tools that every agent get
     "web": "none",  # web tools are disabled offline
     "todo": "update_todo",
 }
+SCHEMA_CASES = (  # the $schema in plugin.json, and what the CLI loads from the plugin
+    (SCHEMA, "agent in com.github.copilot/agents, skill"),
+    (SCHEMA.replace("1.0.0", "1.1.0"), "agent in com.github.copilot/agents, skill"),
+    (SCHEMA.replace("1.0.0", "9.9.9"), "none"),  # an Agent Plugins version that does not exist
+    ("https://example.com/plugin.schema.json", "agent in agents, skill"),  # taken as a legacy plugin
+)
 AGENT_CASES = (  # what the agent file has, its frontmatter, and what the CLI does with it
     ("no frontmatter", None, DROPPED),
     ("no description", "name: x", DROPPED),
@@ -136,9 +143,9 @@ def with_frontmatter(frontmatter: Optional[str], body: str) -> str:
     return f"{body}\n" if frontmatter is None else f"---\n{frontmatter}\n---\n\n{body}\n"
 
 
-def make_plugin(folder: Path, bom: bool = False) -> Path:
-    """Create an Agent Plugins 1.0 plugin named after its folder, and return the folder."""
-    manifest = {"$schema": SCHEMA, "name": folder.name, "version": "1.0.0", "description": "Fixture."}
+def make_plugin(folder: Path, bom: bool = False, schema: str = SCHEMA) -> Path:
+    """Create a plugin named after its folder, by default an Agent Plugins 1.0 one, and return the folder."""
+    manifest = {"$schema": schema, "name": folder.name, "version": "1.0.0", "description": "Fixture."}
     write(folder / "plugin.json", json.dumps(manifest), bom)
     return folder
 
@@ -216,6 +223,33 @@ def alias_facts(lab: Lab) -> List[Fact]:
     return facts + [Fact("tools of every agent", "skill, sql", listing(always)),
                     Fact("agent without a tools field", "gets every tool",
                          f"lacks {listing(missing)}" if missing else "gets every tool")]
+
+
+def schema_facts(lab: Lab) -> List[Fact]:
+    """Measure what loads from a plugin, and which MCP servers count, depending on the $schema."""
+    facts = []
+    for number, (schema, expected) in enumerate(SCHEMA_CASES):
+        plugin = make_plugin(lab.work / f"schema-{number}", schema=schema)
+        loaded = set()
+        for folder, stem in (("com.github.copilot/agents", "inside"), ("agents", "in-root")):
+            add_agent(plugin, stem, 'description: "x"', folder)
+            if run_agent(lab, plugin, stem).request:
+                loaded.add(f"agent in {folder}")
+        add_skill(plugin / "skills", "shown")
+        skills = skill_list(lab, "--plugin-dir", str(plugin))
+        if "shown" in skills.described:
+            loaded.add("skill")
+        facts += [Fact(f"loaded from a plugin with $schema {schema}", expected, listing(loaded)),
+                  Fact(f"message about a plugin with $schema {schema}", "nothing", messages(skills.output))]
+    plugin = make_plugin(lab.work / "servers")
+    for label, schema, expected in (("the same version as", MCP_SCHEMA, "listed"),
+                                    ("another version than", MCP_SCHEMA.replace("1.0.0", "1.1.0"), "not listed")):
+        servers = {"my-server": {"type": "stdio", "command": "true"}}
+        write(plugin / "mcp.json", json.dumps({"$schema": schema, "mcpServers": servers}))
+        known = "my-server" in run_cli(lab, "--plugin-dir", str(plugin), "mcp", "list").stdout
+        facts.append(Fact(f"server of an mcp.json with {label} plugin.json", expected,
+                          "listed" if known else "not listed"))
+    return facts
 
 
 def agent_outcome(lab: Lab, plugin: Path, stem: str, agent: str = "") -> str:
@@ -382,7 +416,7 @@ def measure(copilot: str, work: Path) -> List[Fact]:
     lab = Lab(copilot, isolated_env(work, server.server_address[1]), work, work / "project", requests)
     lab.cwd.mkdir(parents=True)
     try:
-        return (alias_facts(lab) + agent_facts(lab) + skill_facts(lab) + marketplace_facts(lab)
+        return (alias_facts(lab) + schema_facts(lab) + agent_facts(lab) + skill_facts(lab) + marketplace_facts(lab)
                 + skill_list_facts(lab))
     finally:
         server.shutdown()

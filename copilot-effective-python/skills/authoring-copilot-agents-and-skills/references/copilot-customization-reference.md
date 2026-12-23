@@ -9,7 +9,7 @@ Companion to `../SKILL.md`. Table entries marked **observed** were measured with
 | Repository | `.github/agents/<id>.agent.md` | `.github/skills/<name>/SKILL.md`, `.agents/skills/`, `.claude/skills/` | CLI, VS Code, cloud agent (default branch) |
 | Repository, Claude format | `.claude/agents/` | `.claude/skills/` | CLI, VS Code |
 | Personal | `~/.copilot/agents/` | `~/.copilot/skills/`, `~/.agents/skills/` | CLI, VS Code |
-| Agent Plugins 1.0 plugin | `com.github.copilot/agents/` only | `skills/<name>/SKILL.md` | CLI 1.0.80+, VS Code |
+| Agent Plugins plugin (1.0 or 1.1) | `com.github.copilot/agents/` only | `skills/<name>/SKILL.md` | CLI 1.0.80+, VS Code |
 | Legacy plugin (no `$schema`) | `agents/` or the manifest `agents` field | `skills/` or the `skills` field | CLI, VS Code |
 | Organization or enterprise | `agents/` in the org `.github` or `.github-private` repository | per repository | cloud agent; CLI lists them as remote agents |
 
@@ -92,9 +92,10 @@ A `SKILL.md` with missing frontmatter, invalid YAML, or a duplicate key does not
 }
 ```
 
+- **Version.** `$schema` names the Agent Plugins version. Use 1.0.0, the only one that VS Code documents. Copilot CLI loads 1.1.0 in the same way (**observed**; official since 1.0.128). Version 1.1 adds the manifest fields `displayName`, `privacyPolicyUrl` and `termsOfServiceUrl`, and portable hooks in a root `hooks.json`. With any other version, the CLI loads nothing from the plugin and prints no message (**observed**). With any other address, it treats the plugin as a legacy one (**observed**).
 - **Allowed fields.** Only `$schema`, `name`, `version`, `description`, `author` (`name`, `email`, `url`), `homepage`, `repository`, `license`, `keywords`, and `extensions` are allowed. Other fields are ignored, including `agents` and `skills`.
 - **Name rules.** The name uses lowercase letters, digits, `-`, and `.`. It starts and ends alphanumeric, with no `--` or `..`.
-- **Fixed locations.** Skills go in `skills/`; MCP servers in a root `mcp.json` with its own `$schema`. Copilot-only components live under `com.github.copilot/`: `agents/`, `commands/`, `rules/`, `hooks/hooks.json`, `lsp.json`, and `extensions/` (CLI 1.0.79+). Since CLI 1.0.80 these are not read from the plugin root.
+- **Fixed locations.** Skills go in `skills/`; MCP servers in a root `mcp.json`. Its `$schema` must name the same version as the one in `plugin.json`, or none of its servers load (**observed** 1.0.124). Copilot-only components live under `com.github.copilot/`: `agents/`, `commands/`, `rules/`, `hooks/hooks.json`, `lsp.json`, and `extensions/` (CLI 1.0.79+). Since CLI 1.0.80 these are not read from the plugin root.
 - **Encoding.** Save JSON manifests as UTF-8 without a byte-order mark. Copilot CLI rejects a `marketplace.json` that has one (**observed** 1.0.124). With a BOM in `plugin.json`, versions before 1.0.107 load the plugin's skills but none of its agents (**observed** 1.0.95).
 
 ### Marketplace (`.github/plugin/marketplace.json`)
