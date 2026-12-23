@@ -110,7 +110,7 @@ A `SKILL.md` with missing frontmatter, invalid YAML, or a duplicate key does not
 }
 ```
 
-The CLI looks for this file only at the root of the repository or folder that a user adds, as `marketplace.json` or in `.plugin/`, `.github/plugin/` or `.claude-plugin/` (**observed** 1.0.124). `source` is relative to that root, so a plugin in a subfolder has `"source": "./team-tools"`.
+The CLI looks for this file only at the root of the repository or folder that a user adds. It reads the first of `marketplace.json`, `.plugin/marketplace.json`, `.github/plugin/marketplace.json` and `.claude-plugin/marketplace.json`, and ignores the others (**observed** 1.0.95, 1.0.108 and 1.0.124). `source` is always relative to that root, so a plugin in a subfolder has `"source": "./team-tools"`.
 
 Marketplace and plugin entry names allow letters, digits, hyphens, and dots. The CLI rejects underscores and entries without `source` (**observed**). An entry whose `source` directory is missing fails at install time.
 

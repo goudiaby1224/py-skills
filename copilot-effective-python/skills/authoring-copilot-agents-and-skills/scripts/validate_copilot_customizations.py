@@ -52,6 +52,9 @@ AGENT_KEYS = {"name", "description", "tools", "model", "target", "infer",
               "include-custom-instructions", "deferred-tool-loading", "strict-tools-list", "skills"}
 AGENT_BOOL_KEYS = ("disable-model-invocation", "user-invocable",
                    "include-custom-instructions", "deferred-tool-loading", "strict-tools-list")
+# Where Copilot CLI looks below the folder that a user adds as a marketplace; it reads the first file it finds.
+MARKETPLACE_FILES = ("marketplace.json", ".plugin/marketplace.json", ".github/plugin/marketplace.json",
+                     ".claude-plugin/marketplace.json")
 REASONING_EFFORTS = {"none", "minimal", "low", "medium", "high", "xhigh", "max"}
 TOOL_ALIASES = {"read", "edit", "search", "execute", "agent", "web", "todo"}
 TOOL_COMPAT = {"shell", "bash", "powershell", "notebookread", "view", "multiedit", "write",
@@ -537,6 +540,14 @@ def load_frontmatter(text: str) -> Tuple[Optional[Dict[str, Any]], str, str, int
     raise YamlError("frontmatter starts with '---' but has no closing '---' line", 1)
 
 
+def _marketplace_root(path: Path) -> Path:
+    """The folder that the sources in a marketplace file are relative to."""
+    folder = path.absolute().parent
+    if folder.name == "plugin" and folder.parent.name == ".github":
+        return folder.parent.parent
+    return folder.parent if folder.name in (".plugin", ".claude-plugin") else folder
+
+
 def _skill_file_name(folder: Path) -> Optional[str]:
     """Return the on-disk spelling of SKILL.md in folder (case-insensitive file systems hide it)."""
     try:
@@ -667,8 +678,8 @@ class Validator:
         before = len(self.findings), dict(self.counts)
         if (path / "plugin.json").is_file():
             self.validate_plugin(path)
-        market = path / ".github" / "plugin" / "marketplace.json"
-        if market.is_file():
+        market = next((path / place for place in MARKETPLACE_FILES if (path / place).is_file()), None)
+        if market:
             self.validate_marketplace(market)
         if _skill_file_name(path):
             self.validate_skill_dir(path)
@@ -1249,8 +1260,7 @@ class Validator:
         if not self._once(path):
             return
         self.counts["marketplaces"] += 1
-        root = path.parent.parent.parent if (path.parent.name == "plugin" and
-                                             path.parent.parent.name == ".github") else path.parent
+        root = _marketplace_root(path)
         data = self._load_json(path, bom="error")
         if not isinstance(data, dict):
             if data is not None:

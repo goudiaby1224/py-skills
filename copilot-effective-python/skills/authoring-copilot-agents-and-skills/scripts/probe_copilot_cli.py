@@ -269,8 +269,13 @@ def run_checks(session: Session, target: Target, agent: Optional[str], report: D
 
 
 def isolated_env(home: Path, port: int) -> Dict[str, str]:
-    """This process's environment, offline, with a throwaway COPILOT_HOME and the stub model on port."""
-    env = dict(os.environ)
+    """This process's environment, offline, with a throwaway COPILOT_HOME and the stub model on port.
+
+    Your own COPILOT_* settings are left out, except the cache folder: with your own model provider in them, the
+    CLI would not talk to the stub.
+    """
+    env = {name: value for name, value in os.environ.items()
+           if not name.startswith("COPILOT_") or name == "COPILOT_CACHE_HOME"}
     env.update({
         "COPILOT_HOME": str(home),
         "COPILOT_AUTO_UPDATE": "false",

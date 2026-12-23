@@ -457,6 +457,26 @@ class MarketplaceTests(ValidatorCase):
         self.assertFinding(findings, "ERROR", "does not exist")
         self.assertFinding(findings, "WARNING", "differs from plugin.json name")
 
+    def test_every_place_where_the_cli_looks_counts_from_the_root(self) -> None:
+        self.make_plugin()
+        for place in ("marketplace.json", ".plugin/marketplace.json", ".github/plugin/marketplace.json",
+                      ".claude-plugin/marketplace.json"):
+            path = write(self.root / place, json.dumps({
+                "name": "market", "owner": {"name": "Team"}, "plugins": [{"name": "demo", "source": "./plugin"}]}))
+            for given in (self.root, path):
+                with self.subTest(place=place, given="root" if given is self.root else "file"):
+                    self.assertEqual(self.run_validator(given), [])
+                    self.assertEqual((self.counts["marketplaces"], self.counts["plugins"]), (1, 1))
+            path.unlink()
+
+    def test_only_the_file_that_the_cli_reads_is_checked(self) -> None:
+        self.make_plugin()
+        write(self.root / ".claude-plugin" / "marketplace.json", '{"name": "for another tool"}')
+        self.assertFinding(self.run_validator(self.root), "ERROR", "'plugins' must be a non-empty list")
+        write(self.root / ".github" / "plugin" / "marketplace.json", json.dumps({
+            "name": "market", "owner": {"name": "Team"}, "plugins": [{"name": "demo", "source": "./plugin"}]}))
+        self.assertEqual(self.run_validator(self.root), [])
+
     def test_bom_in_marketplace_json_is_an_error(self) -> None:
         self.make_plugin()
         path = write(self.root / ".github" / "plugin" / "marketplace.json", json.dumps({

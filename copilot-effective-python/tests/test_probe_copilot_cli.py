@@ -97,6 +97,19 @@ class AgentBodyMarkerTests(unittest.TestCase):
         self.assertIsNone(probe.agent_body_marker(self.root, "plugin:demo"))
 
 
+class IsolatedEnvTests(unittest.TestCase):
+    def test_your_own_copilot_settings_do_not_reach_the_cli(self) -> None:
+        # With a provider of your own in the environment, the CLI does not talk to the stub as the probe expects.
+        yours = {"COPILOT_PROVIDER_TYPE": "anthropic", "COPILOT_PROVIDER_WIRE_API": "responses",
+                 "COPILOT_PROVIDERS_CONFIG": "providers.json", "COPILOT_SKILLS_DIRS": "skills"}
+        kept = {"COPILOT_CACHE_HOME": "cache", "OTHER": "x"}
+        with mock.patch.dict(os.environ, {**yours, **kept, "COPILOT_OFFLINE": "false"}):
+            env = probe.isolated_env(Path("home"), 1234)
+        self.assertEqual([name for name in yours if name in env], [])
+        expected = {**kept, "COPILOT_HOME": "home", "COPILOT_OFFLINE": "true"}
+        self.assertEqual({name: env[name] for name in expected}, expected)
+
+
 @unittest.skipIf(os.name == "nt", "the fake CLI needs a shebang line")
 class AgentDiscoveryTests(unittest.TestCase):
     def setUp(self) -> None:

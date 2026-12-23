@@ -88,7 +88,7 @@ SKILL_CASES = (  # what the skill has, its folder, its name, its other frontmatt
     ("an unquoted { at the start of its description", "brace", "brace", "description: {x starts it", DROPPED),
 )
 PLACES = ("marketplace.json", ".plugin/marketplace.json", ".github/plugin/marketplace.json",
-          ".claude-plugin/marketplace.json")
+          ".claude-plugin/marketplace.json")  # in the order in which the CLI looks
 GOOD_ENTRY = {"name": "tools", "source": "./tools"}
 
 
@@ -275,12 +275,23 @@ def installing(lab: Lab, marketplace: str) -> str:
     return "installs" if done.returncode == 0 else "does not install"
 
 
+def place_facts(lab: Lab, root: Path) -> List[Fact]:
+    """Measure where the marketplace file may be, and which one counts when there are several."""
+    facts = []
+    for number, place in enumerate(PLACES):
+        folder = make_marketplace(root / f"place-{number}", place)
+        for later in PLACES[number + 1:]:
+            make_marketplace(folder, later, name="ignored")
+        facts.append(Fact(f"marketplace file at {place}, with others at the later places",
+                          f"{ADDED}, plugin installs",
+                          f"{adding(lab, str(folder))}, plugin {installing(lab, folder.name)}"))
+    return facts
+
+
 def marketplace_facts(lab: Lab) -> List[Fact]:
     """Measure where the marketplace file may be, what it may contain, and what installs."""
     root = lab.work / "markets"
-    facts = [Fact(f"marketplace file at {place}", ADDED,
-                  adding(lab, str(make_marketplace(root / f"place-{number}", place))))
-             for number, place in enumerate(PLACES)]
+    facts = place_facts(lab, root)
     make_marketplace(root / "relative")
     facts.append(Fact("marketplace given as ./name", ADDED, adding(lab._replace(cwd=root), "./relative")))
     rejected = {
@@ -294,8 +305,7 @@ def marketplace_facts(lab: Lab) -> List[Fact]:
     facts += [Fact(f"marketplace file {label}", REJECTED, adding(lab, str(folder)))
               for label, folder in rejected.items()]
     adding(lab, str(make_marketplace(root / "absent", entry=dict(GOOD_ENTRY, source="./nowhere"))))
-    return facts + [Fact("plugin with a valid source", "installs", installing(lab, "place-2")),
-                    Fact("plugin whose source folder is missing", "does not install", installing(lab, "absent"))]
+    return facts + [Fact("plugin whose source folder is missing", "does not install", installing(lab, "absent"))]
 
 
 def skill_list(lab: Lab, *options: str) -> SkillList:
