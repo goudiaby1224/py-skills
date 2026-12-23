@@ -96,6 +96,7 @@ SKILL_CASES = (  # what the skill has, its folder, its name, its other frontmatt
     ("a name that differs from its folder", "some-folder", "other-name", 'description: "x"', LOADS),
     ("a grouping folder around it", "group/grouped", "grouped", 'description: "x"', LOADS),
     ("another skill's folder around it", "plain/inner", "inner", 'description: "x"', DROPPED),
+    ("no description", "untold", "untold", "license: MIT", LOADS),
     ("no frontmatter", "bare", "bare", None, DROPPED),
     ("a name of 65 characters", "n" * 65, "n" * 65, 'description: "x"', DROPPED),
     ("a description of 1,025 characters", "long", "long", f'description: "{"d" * 1025}"', DROPPED),
@@ -297,6 +298,57 @@ def agent_facts(lab: Lab) -> List[Fact]:
     ]
 
 
+def name_facts(lab: Lab) -> List[Fact]:
+    """Measure which names start an agent, and which skill counts when several have the same name."""
+    project, first, second = lab.work / "names-project", lab.work / "first", lab.work / "second"
+    here = lab._replace(cwd=project)
+    add_agent(project, "of-project", 'name: Shown Name\ndescription: "x"', folder=".github/agents")
+    add_agent(project, "in-subfolder", 'description: "x"', folder=".github/agents/team")
+    for plugin in (first, second):
+        add_skill(make_plugin(plugin) / "skills", "search")
+    add_agent(first, "of-plugin", 'name: Other Name\ndescription: "x"')
+    add_agent(first, "in-subfolder", 'description: "x"', folder="com.github.copilot/agents/team")
+
+    def sharing() -> str:
+        shown = skill_list(here, "--plugin-dir", str(first), "--plugin-dir", str(second))
+        return listing({name for name in [*shown.described, *shown.by_name] if name.split(":")[-1] == "search"})
+
+    of_plugins = sharing()
+    add_skill(project / ".github" / "skills", "search")
+    return [
+        Fact("agent of a project started by its display name", LOADS,
+             agent_outcome(here, first, "of-project", "Shown Name")),
+        Fact("agent of a plugin started by its display name", DROPPED,
+             agent_outcome(here, first, "of-plugin", "first:Other Name")),
+        Fact("agent in a project's subfolder team, started as team--in-subfolder", LOADS,
+             agent_outcome(here, first, "in-subfolder", "team--in-subfolder")),
+        Fact("agent in a plugin's subfolder team, started as first:team--in-subfolder", DROPPED,
+             agent_outcome(here, first, "in-subfolder", "first:team--in-subfolder")),
+        Fact("a skill name that two plugins share", "first:search, second:search", of_plugins),
+        Fact("the same name when the project has it too", "search", sharing()),
+    ]
+
+
+def skill_place_facts(lab: Lab) -> List[Fact]:
+    """Measure where the CLI finds skills outside the project's own folder."""
+    top, added, custom = lab.work / "top", lab.work / "added", lab.work / "custom"
+    inside = lab._replace(cwd=top / "package")
+    inside.cwd.mkdir(parents=True)
+    (top / ".git").mkdir()  # parent folders count up to the root of the repository
+    add_skill(top / ".github" / "skills", "of-parent")
+    add_skill(added / ".github" / "skills", "of-added")
+    add_skill(custom, "of-custom")
+    with_custom = inside._replace(env=dict(inside.env, COPILOT_SKILLS_DIRS=str(custom)))
+    return [
+        Fact("skill in a parent folder's .github/skills", "with its description",
+             entry(skill_list(inside), "of-parent")),
+        Fact("skill in a folder that is added with --add-dir", "with its description",
+             entry(skill_list(inside, "--add-dir", str(added)), "of-added")),
+        Fact("skill in a folder that COPILOT_SKILLS_DIRS names", "with its description",
+             entry(skill_list(with_custom), "of-custom")),
+    ]
+
+
 def skill_facts(lab: Lab) -> List[Fact]:
     """Measure which skills load."""
     plugin = make_plugin(lab.work / "skills-fixture")
@@ -305,11 +357,12 @@ def skill_facts(lab: Lab) -> List[Fact]:
         write(plugin / "skills" / folder / "SKILL.md", with_frontmatter(frontmatter, SKILL_BODY))
     done = run_cli(lab, "--plugin-dir", str(plugin), "skill", "list", "--json")
     try:
-        loaded = {skill["name"] for skill in json.loads(done.stdout)}
+        loaded = {skill["name"]: skill["description"] for skill in json.loads(done.stdout)}
     except ValueError:
-        loaded = set()  # no readable list: every skill that should load counts as changed
+        loaded = {}  # no readable list: every skill that should load counts as changed
     return [Fact(f"skill with {label}", expected, LOADS if name in loaded else DROPPED)
-            for label, _, name, _, expected in SKILL_CASES]
+            for label, _, name, _, expected in SKILL_CASES] + [
+        Fact("description that the CLI shows for a skill without one", SKILL_BODY, loaded.get("untold", "none"))]
 
 
 def adding(lab: Lab, source: str) -> str:
@@ -430,8 +483,8 @@ def measure(copilot: str, work: Path) -> List[Fact]:
     lab = Lab(copilot, isolated_env(work, server.server_address[1]), work, work / "project", requests)
     lab.cwd.mkdir(parents=True)
     try:
-        return (alias_facts(lab) + schema_facts(lab) + agent_facts(lab) + skill_facts(lab) + marketplace_facts(lab)
-                + skill_list_facts(lab))
+        return (alias_facts(lab) + schema_facts(lab) + agent_facts(lab) + name_facts(lab) + skill_facts(lab)
+                + skill_place_facts(lab) + marketplace_facts(lab) + skill_list_facts(lab))
     finally:
         server.shutdown()
         server.server_close()

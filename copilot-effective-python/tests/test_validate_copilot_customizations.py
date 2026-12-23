@@ -451,6 +451,35 @@ class AgentTests(ValidatorCase):
         self.assertFinding(self.agent("description: `code` agent"), "ERROR",
                            "cannot start an unquoted value")
 
+    def test_agent_in_a_subfolder_of_a_project(self) -> None:
+        agents = self.root / ".github" / "agents"
+        write(agents / "reviewer.agent.md", "---\ndescription: x\n---\n\nBody.\n")
+        write(agents / "team" / "reviewer.agent.md", "---\ndescription: x\n---\n\nBody.\n")
+        write(agents / "team" / "broken.agent.md", "---\nname: Broken\n---\n\nBody.\n")
+        for given in (self.root, agents):
+            with self.subTest(given=given.name):
+                findings = self.run_validator(given)
+                self.assertEqual(self.counts["agents"], 3)
+                self.assertFinding(findings, "INFO", "starts this agent as 'team--reviewer'")
+                self.assertEqual([(f.level, Path(f.path).name) for f in findings if f.level != "INFO"],
+                                 [("ERROR", "broken.agent.md")])  # it has no description
+
+    def test_agent_in_a_subfolder_of_a_plugin(self) -> None:
+        text = "---\ndescription: x\n---\n\nBody.\n"
+        modern = self.make_plugin()
+        write(modern / "com.github.copilot" / "agents" / "team" / "lost.agent.md", text)
+        legacy = self.root / "legacy"
+        write(legacy / "agents" / "team" / "lost.agent.md", text)
+        for listed, errors in ((None, 1), (["agents/", "agents/team/"], 0)):
+            manifest = {"name": "legacy", "version": "1.0.0", "description": "x"}
+            write(legacy / "plugin.json", json.dumps(dict(manifest, agents=listed) if listed else manifest))
+            with self.subTest(listed=listed):
+                lost = [f for f in self.run_validator(legacy) if "does not load agents from subfolders" in f.message]
+                self.assertEqual(len(lost), errors)
+        for given in (modern, modern / "com.github.copilot" / "agents"):
+            with self.subTest(given=given.name):
+                self.assertFinding(self.run_validator(given), "ERROR", "does not load agents from subfolders")
+
     def test_incomplete_mcp_server_keeps_the_agent_from_loading(self) -> None:
         local, remote = "'command' (text), 'args' (a list)", "'url' (text)"
         cases = (('{command: x, args: []}', local), ('{type: local, command: x, tools: ["*"]}', local),

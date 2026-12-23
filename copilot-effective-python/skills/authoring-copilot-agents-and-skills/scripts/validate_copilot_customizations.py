@@ -764,7 +764,7 @@ class Validator:
             self.validate_skill_dir(path)
         for agents in (path / ".github" / "agents",):
             if agents.is_dir():
-                self.validate_agents_dir(agents, require_suffix=True)
+                self.validate_agents_dir(agents)
         for skills in (path / ".github" / "skills", path / ".agents" / "skills",
                        path / ".claude" / "skills"):
             if skills.is_dir():
@@ -772,7 +772,8 @@ class Validator:
         if path.name == "skills" and not (path / "SKILL.md").exists():
             self.validate_skills_dir(path)
         if path.name == "agents":
-            self.validate_agents_dir(path, require_suffix=True)
+            in_plugin = path.parent.name == "com.github.copilot" or (path.parent / "plugin.json").is_file()
+            self.validate_agents_dir(path, plugin_folders=[path] if in_plugin else None)
         if (len(self.findings), self.counts) == before:
             self.warning(path, "no Copilot agents, skills, plugin, or marketplace found here")
 
@@ -1010,33 +1011,39 @@ class Validator:
                 f"Python {floor}"))
 
     # -- agents ----------------------------------------------------------
-    def validate_agents_dir(self, agents: Path, require_suffix: bool) -> None:
-        """Check every agent file in an agents folder and report duplicate agent IDs."""
+    def validate_agents_dir(self, agents: Path, plugin_folders: Optional[List[Path]] = None) -> None:
+        """Check every agent file in an agents folder and its subfolders, and report duplicate agent IDs.
+
+        For a plugin, plugin_folders holds all folders from which it loads agents: Copilot CLI looks only at
+        the files that lie directly in them.
+        """
         ids: Dict[str, Path] = {}
-        for file in sorted(p for p in agents.iterdir() if p.is_file() and p.suffix == ".md"):
+        for file in sorted(p for p in agents.rglob("*") if p.is_file() and p.suffix == ".md"):
+            if plugin_folders is not None and file.parent != agents:
+                if file.parent not in plugin_folders:
+                    self.error(file, "Copilot CLI does not load agents from subfolders of a plugin's agents "
+                                     f"folder and prints no message; move the file to {agents.name}/")
+                continue
             if not file.name.endswith(".agent.md"):
-                if require_suffix:
-                    self.warning(file, "agent files should end in .agent.md; other surfaces "
-                                       "may not load plain .md files from this directory")
-                else:
-                    continue
-            agent_id = self.validate_agent(file)
+                self.warning(file, "agent files should end in .agent.md; other surfaces "
+                                   "may not load plain .md files from this directory")
+            agent_id = self.validate_agent(file, agents)
             if agent_id:
                 if agent_id in ids:
                     self.error(file, f"duplicate agent ID {agent_id!r} "
                                      f"(also {self._rel(ids[agent_id])})")
                 ids[agent_id] = file
 
-    def validate_agent(self, file: Path) -> Optional[str]:
+    def validate_agent(self, file: Path, agents: Optional[Path] = None) -> Optional[str]:
         """Check a custom agent file: its name, frontmatter fields, and instructions body.
 
-        Returns the agent ID (the file name without .agent.md, or without .md for a plain .md file), or None
-        when the file was already checked.
+        agents is the agents folder in which the file was found. Returns the agent ID, or None when the file
+        was already checked.
         """
         if not self._once(file):
             return None
         self.counts["agents"] += 1
-        stem = self._agent_id(file)
+        stem = self._agent_id(file, agents or file.parent)
         text = self._read(file)
         if text is None:
             return stem
@@ -1055,8 +1062,11 @@ class Validator:
         self._check_agent_rest(file, data, raw, body, body_line)
         return stem
 
-    def _agent_id(self, file: Path) -> str:
-        """Return the agent ID from the file name, reporting names Copilot rejects or that break the style."""
+    def _agent_id(self, file: Path, agents: Path) -> str:
+        """Return the agent ID, reporting file names Copilot rejects or that break the style.
+
+        The ID is the file name without .agent.md or .md, after the names of the subfolders: team--reviewer.
+        """
         stem = file.name[:-len(".agent.md")] if file.name.endswith(".agent.md") else file.stem
         if not AGENT_FILE_CHARS.match(stem):
             self.error(file, f"agent file name {file.name!r} may contain only letters, digits, "
@@ -1064,6 +1074,11 @@ class Validator:
         elif not AGENT_FILE_STYLE.match(stem):
             self.warning(file, f"use a lowercase, hyphenated file name such as "
                                f"{stem.lower().replace('_', '-')!r}.agent.md")
+        subfolders = file.parent.relative_to(agents).parts
+        if subfolders:
+            stem = "--".join([*subfolders, stem])
+            self.info(file, f"Copilot CLI starts this agent as {stem!r}; VS Code and the cloud agent do not "
+                            "document agents in subfolders")
         return stem
 
     def _check_agent_identity(self, file: Path, data: Dict[str, Any], raw: str, stem: str) -> None:
@@ -1228,7 +1243,7 @@ class Validator:
                 self.validate_skills_dir(skills)
         for agents in agents_dirs:
             if agents.is_dir():
-                self.validate_agents_dir(agents, require_suffix=True)
+                self.validate_agents_dir(agents, plugin_folders=agents_dirs)
 
     def _ap_layout(self, root: Path, manifest: Path, data: Dict[str, Any],
                    version: str) -> Tuple[List[Path], List[Path]]:
