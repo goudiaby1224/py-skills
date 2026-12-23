@@ -360,10 +360,14 @@ class AgentTests(ValidatorCase):
 
     def test_tools(self) -> None:
         findings = self.agent('description: x\ntools: ["read", "search", "codebase"]')
-        self.assertFinding(findings, "WARNING", "grants no file-search tools")
+        self.assertFinding(findings, "INFO", "before 1.0.107")
         self.assertFinding(findings, "WARNING", "'codebase' is not a documented")
         self.assertFinding(self.agent("description: x\ntools: 7", name="t2"), "ERROR",
                            "tools must be a list")
+
+    def test_search_alone_passes_strict(self) -> None:
+        findings = self.agent('description: x\ntools: ["read", "search"]')
+        self.assertEqual([f for f in findings if f.level != "INFO"], [])
 
     def test_body_limit_and_file_names(self) -> None:
         findings = self.agent("description: x", body="a" * 30001)
@@ -404,11 +408,13 @@ class PluginTests(ValidatorCase):
         self.assertFinding(findings, "ERROR", "must be 1-64 lowercase")
         self.assertFinding(findings, "ERROR", "only from com.github.copilot/agents/")
 
-    def test_bom_in_plugin_json_is_an_error(self) -> None:
+    def test_bom_in_plugin_json_warns(self) -> None:
         plugin = self.make_plugin()
         manifest = plugin / "plugin.json"
         manifest.write_bytes(b"\xef\xbb\xbf" + manifest.read_bytes())
-        self.assertFinding(self.run_validator(plugin), "ERROR", "byte-order mark")
+        findings = self.run_validator(plugin)
+        self.assertFinding(findings, "WARNING", "byte-order mark")
+        self.assertNoErrors(findings)
 
     def test_legacy_and_unknown_schema(self) -> None:
         plugin = self.make_plugin({"name": "legacy-demo"})
@@ -442,6 +448,14 @@ class MarketplaceTests(ValidatorCase):
         self.assertFinding(findings, "ERROR", "plugins[1].source is required")
         self.assertFinding(findings, "ERROR", "does not exist")
         self.assertFinding(findings, "WARNING", "differs from plugin.json name")
+
+    def test_bom_in_marketplace_json_is_an_error(self) -> None:
+        self.make_plugin()
+        path = write(self.root / ".github" / "plugin" / "marketplace.json", json.dumps({
+            "name": "market", "owner": {"name": "Team"}, "plugins": [{"name": "demo", "source": "./plugin"}]}))
+        self.assertNoErrors(self.run_validator(self.root))
+        path.write_bytes(b"\xef\xbb\xbf" + path.read_bytes())
+        self.assertFinding(self.run_validator(self.root), "ERROR", "byte-order mark")
 
 
 class RepositoryTests(ValidatorCase):

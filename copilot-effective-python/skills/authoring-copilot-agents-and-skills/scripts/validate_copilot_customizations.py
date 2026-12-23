@@ -3,8 +3,8 @@
 
 Standard library only; runs on Python 3.9 and newer. The checks encode the
 Agent Skills specification, the Agent Plugins 1.0 manifest schema, GitHub's
-custom-agent reference, and behavior observed in Copilot CLI 1.0.86 and 1.0.89
-(a malformed agent disappears without any message; a malformed skill does not load).
+custom-agent reference, and behavior observed in Copilot CLI 1.0.95, 1.0.108 and
+1.0.124 (a malformed agent disappears without a message; a malformed skill does not load).
 
 Usage:
     python3 validate_copilot_customizations.py [--json] [--strict]
@@ -622,11 +622,11 @@ class Validator:
         if data.startswith(b"\xef\xbb\xbf"):
             if bom == "error":
                 self.error(path, "file starts with a UTF-8 byte-order mark; save it as UTF-8 without "
-                                 "a BOM (with a BOM in plugin.json, Copilot CLI 1.0.89 ignores the "
-                                 "plugin's agents)")
+                                 "a BOM (Copilot CLI rejects a marketplace.json that has one)")
             elif bom == "warn":
                 self.warning(path, "file starts with a UTF-8 byte-order mark; current Copilot CLI "
-                                   "accepts it, but save it without a BOM for other tools")
+                                   "accepts it, but save it without a BOM for other tools and "
+                                   "older CLI versions")
             data = data[3:]
         try:
             return data.decode("utf-8")
@@ -634,8 +634,8 @@ class Validator:
             self.error(path, f"file is not valid UTF-8: {exc}")
             return None
 
-    def _load_json(self, path: Path) -> Optional[Any]:
-        text = self._read(path, bom="error")
+    def _load_json(self, path: Path, bom: str = "warn") -> Optional[Any]:
+        text = self._read(path, bom)
         if text is None:
             return None
         try:
@@ -1048,9 +1048,8 @@ class Validator:
             self.warning(file, f"tool {tool!r} is not a documented cross-surface alias; "
                                "surfaces that do not define it ignore it", line)
         if "search" in lowered and not {"grep", "glob"} & lowered:
-            self.warning(file, "Copilot CLI (checked 1.0.86 and 1.0.89) grants no file-search "
-                               "tools for 'search' alone; also list its documented aliases "
-                               "'Grep' and 'Glob'", line)
+            self.info(file, "Copilot CLI before 1.0.107 may grant no file-search tools for 'search' "
+                            "alone; add 'Grep' and 'Glob' if the agent must work there", line)
         if "*" in tools and len(tools) > 1:
             self.info(file, "'*' already grants every tool; the other entries are redundant", line)
 
@@ -1248,7 +1247,7 @@ class Validator:
         self.counts["marketplaces"] += 1
         root = path.parent.parent.parent if (path.parent.name == "plugin" and
                                              path.parent.parent.name == ".github") else path.parent
-        data = self._load_json(path)
+        data = self._load_json(path, bom="error")
         if not isinstance(data, dict):
             if data is not None:
                 self.error(path, "marketplace.json must contain a JSON object")

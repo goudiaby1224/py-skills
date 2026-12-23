@@ -1,0 +1,383 @@
+#!/usr/bin/env python3
+"""Measure how Copilot CLI treats small fixture plugins, and compare that with what this plugin's guidance says.
+
+The authoring skill's reference marks such statements **observed**. Run this script after a Copilot CLI upgrade.
+When a line starts with CHANGED, correct the guidance first, and then the expected value here.
+
+Usage:
+    python3 tests/measure_copilot_cli.py [--copilot PATH]
+
+The CLI runs offline, with the probe's stub model and a throwaway COPILOT_HOME and cache folder (about 340 MB).
+Nothing reaches a model, and your Copilot settings stay as they are. It takes less than a minute.
+
+Standard library only; Python 3.9+. Exit status: 0 when every statement holds, 1 when one changed, 2 when the
+CLI is missing.
+"""
+from __future__ import annotations
+
+import argparse
+import importlib.util
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import threading
+from http.server import ThreadingHTTPServer
+from pathlib import Path
+from typing import Any, Dict, List, NamedTuple, Optional, Set, Tuple
+
+sys.dont_write_bytecode = True  # keep __pycache__ out of the shipped skill folder
+PROBE = (Path(__file__).resolve().parents[1] / "skills" / "authoring-copilot-agents-and-skills" / "scripts"
+         / "probe_copilot_cli.py")
+_spec = importlib.util.spec_from_file_location("probe_for_measuring", PROBE)
+probe = importlib.util.module_from_spec(_spec)
+sys.modules[_spec.name] = probe
+_spec.loader.exec_module(probe)
+
+SCHEMA = "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json"
+TIMEOUT = 240  # seconds for one CLI call
+SKILL_BODY = "This sentence stands only in the body of a fixture skill."
+LOADS, DROPPED = "loads", "does not load"
+ADDED, REJECTED = "is added", "is rejected"
+
+ALIAS_TOOLS = {  # what each alias grants besides the tools that every agent gets
+    "read": "view",
+    "edit": "create, edit",
+    "search": "glob, grep",
+    "Grep": "grep",
+    "Glob": "glob",
+    "execute": "bash, list_bash, read_bash, stop_bash",
+    "agent": "list_agents, read_agent, task, write_agent",
+    "web": "none",  # web tools are disabled offline
+    "todo": "update_todo",
+}
+AGENT_CASES = (  # what the agent file has, its frontmatter, and what the CLI does with it
+    ("no frontmatter", None, DROPPED),
+    ("no description", "name: x", DROPPED),
+    ("invalid YAML", "description: Use when: X", DROPPED),
+    ("a duplicate key", 'description: "a"\ndescription: "b"', DROPPED),
+    ("skills as text", 'description: "x"\nskills: shown', DROPPED),
+    ("skills without a value", 'description: "x"\nskills:', DROPPED),
+    ("skills as a number", 'description: "x"\nskills: 7', DROPPED),
+    ("a number among its skills", 'description: "x"\nskills: ["shown", 7]', DROPPED),
+    ("an unknown name in skills", 'description: "x"\nskills: ["absent"]', LOADS),
+    ("a skill's name in skills", 'description: "x"\nskills: ["shown"]', "loads with the skill's text"),
+    ("an unavailable model", 'description: "x"\nmodel: no-such-model', "loads with a warning"),
+)
+SKILL_CASES = (  # what the skill has, its folder, its name, its other frontmatter, and what the CLI does with it
+    ("only the required fields", "plain", "plain", 'description: "x"', LOADS),
+    ("license, compatibility and metadata", "optional", "optional",
+     'description: "x"\nlicense: MIT\ncompatibility: "x"\nmetadata:\n  a: "b"', LOADS),
+    ("a name that differs from its folder", "some-folder", "other-name", 'description: "x"', LOADS),
+    ("a grouping folder around it", "group/grouped", "grouped", 'description: "x"', LOADS),
+    ("another skill's folder around it", "plain/inner", "inner", 'description: "x"', DROPPED),
+    ("no frontmatter", "bare", "bare", None, DROPPED),
+    ("a name of 65 characters", "n" * 65, "n" * 65, 'description: "x"', DROPPED),
+    ("a description of 1,025 characters", "long", "long", f'description: "{"d" * 1025}"', DROPPED),
+    ("a duplicate key", "twice", "twice", 'description: "a"\ndescription: "b"', DROPPED),
+    ("an unquoted colon and space in its description", "colon", "colon", "description: Use when: X", DROPPED),
+    ("an unquoted ` at the start of its description", "tick", "tick", "description: `x` starts it", DROPPED),
+    ("an unquoted @ at the start of its description", "at", "at", "description: @x starts it", DROPPED),
+    ("an unquoted % at the start of its description", "percent", "percent", "description: %x starts it", DROPPED),
+    ("an unquoted '- ' at the start of its description", "dash", "dash", "description: - x starts it", DROPPED),
+    ("an unquoted [ at the start of its description", "bracket", "bracket", "description: [x starts it", DROPPED),
+    ("an unquoted { at the start of its description", "brace", "brace", "description: {x starts it", DROPPED),
+)
+PLACES = ("marketplace.json", ".plugin/marketplace.json", ".github/plugin/marketplace.json",
+          ".claude-plugin/marketplace.json")
+GOOD_ENTRY = {"name": "tools", "source": "./tools"}
+
+
+class Fact(NamedTuple):
+    """One statement about the CLI: what it is about, what the guidance says, and what the CLI did."""
+
+    claim: str
+    expected: str
+    observed: str
+
+
+class Lab(NamedTuple):
+    """An isolated CLI setup: executable, environment, fixtures folder, working folder, and recorded requests."""
+
+    copilot: str
+    env: Dict[str, str]
+    work: Path
+    cwd: Path
+    requests: List[Dict[str, Any]]
+
+
+class AgentRun(NamedTuple):
+    """What happened when an agent was started: its request to the model ({} if it did not load), and the output."""
+
+    request: Dict[str, Any]
+    output: str
+
+
+def write(path: Path, text: str, bom: bool = False) -> None:
+    """Write UTF-8 text, with a byte-order mark if asked, and create the folders above it."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text, encoding="utf-8-sig" if bom else "utf-8")
+
+
+def with_frontmatter(frontmatter: Optional[str], body: str) -> str:
+    """Return the Markdown file's text; None leaves the frontmatter out."""
+    return f"{body}\n" if frontmatter is None else f"---\n{frontmatter}\n---\n\n{body}\n"
+
+
+def make_plugin(folder: Path, bom: bool = False) -> Path:
+    """Create an Agent Plugins 1.0 plugin named after its folder, and return the folder."""
+    manifest = {"$schema": SCHEMA, "name": folder.name, "version": "1.0.0", "description": "Fixture."}
+    write(folder / "plugin.json", json.dumps(manifest), bom)
+    return folder
+
+
+def agent_body(stem: str) -> str:
+    """Return the instructions of a fixture agent, by which its request is recognized."""
+    return f"These are the instructions of the fixture agent {stem}."
+
+
+def add_agent(plugin: Path, stem: str, frontmatter: Optional[str],
+              folder: str = "com.github.copilot/agents") -> None:
+    """Add an agent file to the plugin."""
+    write(plugin / folder / f"{stem}.agent.md", with_frontmatter(frontmatter, agent_body(stem)))
+
+
+def add_skill(skills: Path, name: str, description: str = "Fixture.") -> None:
+    """Add a valid skill to a skills folder."""
+    write(skills / name / "SKILL.md", with_frontmatter(f'name: {name}\ndescription: "{description}"', SKILL_BODY))
+
+
+def make_marketplace(folder: Path, place: str = PLACES[2], name: str = "", entry: Optional[Dict[str, str]] = None,
+                     bom: bool = False) -> Path:
+    """Create a folder with the plugin `tools` and a marketplace file that lists one plugin; return the folder."""
+    market = {"name": name or folder.name, "owner": {"name": "x"},
+              "metadata": {"description": "x", "version": "1.0.0"},
+              "plugins": [dict(entry or GOOD_ENTRY, description="x", version="1.0.0")]}
+    write(folder / place, json.dumps(market), bom)
+    make_plugin(folder / "tools")
+    return folder
+
+
+def run_cli(lab: Lab, *args: str) -> subprocess.CompletedProcess:
+    """Run the CLI once in the lab's setup."""
+    return probe.run([lab.copilot, *args], lab.env, lab.cwd, TIMEOUT)
+
+
+def run_agent(lab: Lab, plugin: Path, stem: str, agent: str = "") -> AgentRun:
+    """Start a plugin's agent, by default as <plugin>:<id>, and return what the CLI sent and printed."""
+    lab.requests.clear()
+    done = run_cli(lab, "--plugin-dir", str(plugin), "--agent", agent or f"{plugin.name}:{stem}",
+                   "-p", "Say one word.")
+    request = next((r for r in lab.requests if agent_body(stem) in probe.system_text(r)), {})
+    return AgentRun(request, done.stdout + done.stderr)
+
+
+def listing(names: Set[str]) -> str:
+    """Return the names in alphabetical order, or "none"."""
+    return ", ".join(sorted(names)) or "none"
+
+
+def tool_names(request: Dict[str, Any]) -> Set[str]:
+    """Return the names of the tools that a request offers the model."""
+    return {tool.get("function", tool).get("name", "?") for tool in request.get("tools", [])}
+
+
+def alias_facts(lab: Lab) -> List[Fact]:
+    """Measure what each tool alias grants, what every agent gets, and what an agent without `tools` gets."""
+    plugin = make_plugin(lab.work / "aliases")
+    granted = {}
+    for alias in ALIAS_TOOLS:
+        add_agent(plugin, alias.lower(), f'description: "x"\ntools: ["{alias}"]')
+        granted[alias] = tool_names(run_agent(lab, plugin, alias.lower()).request)
+    add_agent(plugin, "omitted", 'description: "x"')
+    everything = tool_names(run_agent(lab, plugin, "omitted").request)
+    always = set.intersection(*granted.values())
+    missing = {"fetch_copilot_cli_documentation"}.union(*granted.values()) - everything
+    facts = [Fact(f"alias {alias}", tools, listing(granted[alias] - always))
+             for alias, tools in ALIAS_TOOLS.items()]
+    return facts + [Fact("tools of every agent", "skill, sql", listing(always)),
+                    Fact("agent without a tools field", "gets every tool",
+                         f"lacks {listing(missing)}" if missing else "gets every tool")]
+
+
+def agent_outcome(lab: Lab, plugin: Path, stem: str, agent: str = "") -> str:
+    """Start the agent and say whether it loaded, and whether a skill's text or a model warning came with it."""
+    run = run_agent(lab, plugin, stem, agent)
+    if not run.request:
+        return DROPPED
+    if SKILL_BODY in json.dumps(run.request["messages"]):
+        return "loads with the skill's text"
+    return "loads with a warning" if "preferred model" in run.output else LOADS
+
+
+def agent_facts(lab: Lab) -> List[Fact]:
+    """Measure which agent files load."""
+    plugin = make_plugin(lab.work / "agents-fixture")
+    add_skill(plugin / "skills", "shown")
+    facts = []
+    for number, (label, frontmatter, expected) in enumerate(AGENT_CASES):
+        add_agent(plugin, f"case-{number}", frontmatter)
+        facts.append(Fact(f"agent with {label}", expected, agent_outcome(lab, plugin, f"case-{number}")))
+    add_agent(plugin, "valid", 'description: "x"')
+    add_agent(plugin, "in-root", 'description: "x"', folder="agents")
+    marked = make_plugin(lab.work / "marked", bom=True)
+    add_agent(marked, "valid", 'description: "x"')
+    return facts + [
+        Fact("agent selected without its plugin's name", DROPPED, agent_outcome(lab, plugin, "valid", "valid")),
+        Fact("agent in a root agents/ folder", DROPPED, agent_outcome(lab, plugin, "in-root")),
+        Fact("agent of a plugin.json with a byte-order mark", LOADS, agent_outcome(lab, marked, "valid")),
+    ]
+
+
+def skill_facts(lab: Lab) -> List[Fact]:
+    """Measure which skills load."""
+    plugin = make_plugin(lab.work / "skills-fixture")
+    for _, folder, name, rest, _ in SKILL_CASES:
+        frontmatter = None if rest is None else f"name: {name}\n{rest}"
+        write(plugin / "skills" / folder / "SKILL.md", with_frontmatter(frontmatter, SKILL_BODY))
+    done = run_cli(lab, "--plugin-dir", str(plugin), "skill", "list", "--json")
+    try:
+        loaded = {skill["name"] for skill in json.loads(done.stdout)}
+    except ValueError:
+        loaded = set()  # no readable list: every skill that should load counts as changed
+    return [Fact(f"skill with {label}", expected, LOADS if name in loaded else DROPPED)
+            for label, _, name, _, expected in SKILL_CASES]
+
+
+def adding(lab: Lab, source: str) -> str:
+    """Add a marketplace and say whether the CLI accepted it."""
+    return ADDED if run_cli(lab, "plugin", "marketplace", "add", source).returncode == 0 else REJECTED
+
+
+def installing(lab: Lab, marketplace: str) -> str:
+    """Install the plugin `tools` from a marketplace and say whether that worked."""
+    done = run_cli(lab, "plugin", "install", f"tools@{marketplace}")
+    return "installs" if done.returncode == 0 else "does not install"
+
+
+def marketplace_facts(lab: Lab) -> List[Fact]:
+    """Measure where the marketplace file may be, what it may contain, and what installs."""
+    root = lab.work / "markets"
+    facts = [Fact(f"marketplace file at {place}", ADDED,
+                  adding(lab, str(make_marketplace(root / f"place-{number}", place))))
+             for number, place in enumerate(PLACES)]
+    make_marketplace(root / "relative")
+    facts.append(Fact("marketplace given as ./name", ADDED, adding(lab._replace(cwd=root), "./relative")))
+    rejected = {
+        "only in the plugin's folder": make_marketplace(root / "inside", f"tools/{PLACES[2]}"),
+        "with a byte-order mark": make_marketplace(root / "marked", bom=True),
+        "with an underscore in its name": make_marketplace(root / "name", name="my_market"),
+        "with an underscore in a plugin's name":
+            make_marketplace(root / "entry", entry=dict(GOOD_ENTRY, name="my_tools")),
+        "with an entry without source": make_marketplace(root / "sourceless", entry={"name": "tools"}),
+    }
+    facts += [Fact(f"marketplace file {label}", REJECTED, adding(lab, str(folder)))
+              for label, folder in rejected.items()]
+    adding(lab, str(make_marketplace(root / "absent", entry=dict(GOOD_ENTRY, source="./nowhere"))))
+    return facts + [Fact("plugin with a valid source", "installs", installing(lab, "place-2")),
+                    Fact("plugin whose source folder is missing", "does not install", installing(lab, "absent"))]
+
+
+def skill_list(lab: Lab) -> Tuple[Dict[str, str], List[str]]:
+    """Return the prompt's skills: name to location for those with a description, and those listed by name only."""
+    lab.requests.clear()
+    run_cli(lab, "-p", "Say one word.")
+    text = max((probe.system_text(request) for request in lab.requests), key=len, default="")
+    described = re.findall(r"<name>([^<]+)</name>\s*<description>.*?</description>\s*<location>([^<]+)</location>",
+                           text, re.DOTALL)
+    by_name = re.search(r"\(invoke by name\): ([^\n]*)", text)
+    return dict(described), by_name.group(1).split(", ") if by_name else []
+
+
+def list_entry(lab: Lab, name: str) -> str:
+    """Say how the skill appears in the prompt's list."""
+    described, by_name = skill_list(lab)
+    if name in described:
+        return "with its description"
+    return "by name only" if name in by_name else "not at all"
+
+
+def skill_list_facts(lab: Lab) -> List[Fact]:
+    """Measure the order of the prompt's skill list, and what is left out when there are many skills."""
+    home, project = lab.work / "busy-home", lab.work / "busy-project"
+    busy = lab._replace(env=dict(lab.env, COPILOT_HOME=str(home)), cwd=project)
+    market = make_marketplace(lab.work / "busy-market")
+    for skills, names in ((project / ".github" / "skills", ("of-project", "project-and-plugin")),
+                          (home / "skills", ("of-user", "user-and-plugin")),
+                          (market / "tools" / "skills", ("of-plugin", "project-and-plugin", "user-and-plugin"))):
+        for name in names:
+            add_skill(skills, name)
+    adding(busy, str(market))
+    installing(busy, "busy-market")
+    described, _ = skill_list(busy)
+    order = ", ".join(dict.fromkeys(described.values()))  # a dict keeps the first of each, in order
+    for number in range(40):
+        add_skill(home / "skills", f"other-{number:02}", "Use when working on something else. " * 8)
+    larger = busy._replace(env=dict(busy.env, SKILL_CHAR_BUDGET="30000"))
+    return [
+        Fact("order of the skill list", "project, user, plugin, builtin", order),
+        Fact("skill name that a project and an installed plugin share", "project",
+             described.get("project-and-plugin", "not listed")),
+        Fact("skill name that a user and an installed plugin share", "user",
+             described.get("user-and-plugin", "not listed")),
+        Fact("plugin skill next to 40 others is listed", "by name only", list_entry(busy, "of-plugin")),
+        Fact("the same with SKILL_CHAR_BUDGET=30000", "with its description", list_entry(larger, "of-plugin")),
+    ]
+
+
+def isolated_env(work: Path, port: int = 0) -> Dict[str, str]:
+    """Return the probe's offline environment, with the CLI's cache under work too and the default list budget."""
+    env = dict(probe.isolated_env(work / "home", port), COPILOT_CACHE_HOME=str(work / "cache"))
+    env.pop("SKILL_CHAR_BUDGET", None)
+    return env
+
+
+def measure(copilot: str, work: Path) -> List[Fact]:
+    """Run the CLI on fixtures built under work, and return every statement with what was observed."""
+    requests: List[Dict[str, Any]] = []
+    server = ThreadingHTTPServer(("127.0.0.1", 0), probe.make_handler(requests))
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    lab = Lab(copilot, isolated_env(work, server.server_address[1]), work, work / "project", requests)
+    lab.cwd.mkdir(parents=True)
+    try:
+        return (alias_facts(lab) + agent_facts(lab) + skill_facts(lab) + marketplace_facts(lab)
+                + skill_list_facts(lab))
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def report(facts: List[Fact]) -> int:
+    """Print one line for each fact and return the exit status: 1 if any changed."""
+    changed = 0
+    for fact in facts:
+        if fact.observed == fact.expected:
+            print(f"ok      {fact.claim}: {fact.observed}")
+        else:
+            changed += 1
+            print(f"CHANGED {fact.claim}: expected {fact.expected}; observed {fact.observed}")
+    print(f"{len(facts)} statements measured, {changed} changed")
+    return 1 if changed else 0
+
+
+def main(argv: Optional[List[str]] = None) -> int:
+    """Measure the CLI named on the command line, print the report, and return the exit status."""
+    parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    parser.add_argument("--copilot", default="copilot", help="Copilot CLI to measure (default: copilot)")
+    args = parser.parse_args(argv)
+    found = shutil.which(args.copilot)
+    if found is None:
+        print(f"copilot executable not found: {args.copilot}", file=sys.stderr)
+        return 2
+    copilot = os.path.abspath(found)  # the CLI runs in another folder, so "./copilot" must not stay relative
+    with tempfile.TemporaryDirectory(prefix="copilot-measure-") as folder:
+        work = Path(folder).resolve()
+        print(probe.run([copilot, "--version"], isolated_env(work), work, TIMEOUT).stdout.strip().split("\n")[0])
+        return report(measure(copilot, work))
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -33,7 +33,8 @@ copilot-effective-python/
 │       ├── SKILL.md
 │       ├── references/copilot-customization-reference.md
 │       └── scripts/validate_copilot_customizations.py, probe_copilot_cli.py
-├── tests/                               # stdlib unittest suites: validator, probe, script shape, marketplace entry, and Python version claims
+├── tests/                               # stdlib unittest suites (validator, probe, script shape, marketplace entry,
+│                                        # Python version claims) and measure_copilot_cli.py
 ├── COVERAGE.md
 └── VALIDATION.md
 ```
@@ -85,7 +86,7 @@ Copilot selects relevant skills from their descriptions and the request; naming 
 
 ## Checks
 
-Run these from the plugin root. The scripts and tests use only the Python standard library; the probe also needs Copilot CLI, and the test loop uses `uv` to run each interpreter. For a complete syntax check of helper scripts, also run the validator under the oldest supported Python.
+Run these from the plugin root. The scripts and tests use only the Python standard library; the probe and `measure_copilot_cli.py` also need Copilot CLI, and the test loop uses `uv` to run each interpreter. For a complete syntax check of helper scripts, also run the validator under the oldest supported Python.
 
 ```sh
 # Static checks for agents, skills, plugin.json, and marketplace.json (exit 1 on errors).
@@ -97,6 +98,9 @@ python3 skills/authoring-copilot-agents-and-skills/scripts/probe_copilot_cli.py 
 
 # Validator and probe tests, the scripts' shape, the marketplace entry, and the skills' Python version claims, on every supported interpreter
 for v in 3.9 3.10 3.11 3.12 3.13 3.14 3.15; do uv run --no-project --python $v python -B -m unittest discover -s tests; done
+
+# After a Copilot CLI upgrade: does the CLI still behave as the authoring guidance says? Offline; names each change
+python3 tests/measure_copilot_cli.py
 ```
 
 ## Scope and validation

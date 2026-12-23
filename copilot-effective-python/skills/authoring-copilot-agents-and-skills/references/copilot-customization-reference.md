@@ -1,6 +1,6 @@
 # Copilot customization reference
 
-Companion to `../SKILL.md`. Table entries marked **observed** were measured with Copilot CLI 1.0.86 on 2026-09-29 and 1.0.89 on 2026-09-30, using `scripts/probe_copilot_cli.py` and isolated `COPILOT_HOME` directories. All other entries come from the sources listed at the end. "Not documented" means no source describes the field on that surface. It does not mean the field is rejected.
+Companion to `../SKILL.md`. Table entries marked **observed** were measured with Copilot CLI 1.0.86 and 1.0.89 in September 2026 and again with 1.0.95, 1.0.108 and 1.0.124 on 2026-12-23, using `scripts/probe_copilot_cli.py` and isolated `COPILOT_HOME` directories. All other entries come from the sources listed at the end. "Not documented" means no source describes the field on that surface. It does not mean the field is rejected.
 
 ## Discovery locations
 
@@ -26,7 +26,7 @@ Companion to `../SKILL.md`. Table entries marked **observed** were measured with
 | `description` | string, required | Agent skipped without it, with no message (**observed**) | Required; shown as placeholder text | Required |
 | `name` | string | Display label only; ID comes from file name | Display name; defaults to file name | Display name |
 | `tools` | list or comma-separated string | Aliases mapped (see below); unknown names ignored | Tool or tool-set names; unavailable ones ignored | Aliases mapped |
-| `model` | string or ordered list | Tried in order (1.0.83+); unavailable model falls back to default with a warning (**observed**) | Single or prioritized list | Documented; reported as ignored by some sources |
+| `model` | string or ordered list | Tried in order (1.0.83+); unavailable model falls back to the default (**observed**), with a warning (**observed** 1.0.124) | Single or prioritized list | Documented; reported as ignored by some sources |
 | `target` | `vscode` or `github-copilot` | Not documented | Restricts the agent to that environment | Restricts the agent to that environment |
 | `disable-model-invocation` | boolean | Agent is not offered for automatic delegation | Not available as a subagent | Not chosen automatically |
 | `user-invocable` | boolean | Hidden from the `/agent` picker when false (changelog 0.0.412) | Hidden from the agent picker when false | Cannot be selected manually when false |
@@ -47,15 +47,15 @@ The cloud agent limits the Markdown body to 30,000 characters. Unknown fields pr
 
 Documented aliases are case-insensitive, and each surface maps them to its own tools:
 
-| Alias | Compatible names | Effective CLI tools (**observed**, 1.0.86 and 1.0.89) |
+| Alias | Compatible names | Effective CLI tools (**observed**, 1.0.108 and 1.0.124) |
 |---|---|---|
 | `read` | `Read`, `NotebookRead`, `view` | `view` |
 | `edit` | `Edit`, `MultiEdit`, `Write`, `NotebookEdit` | `create`, `edit` |
-| `search` | `Grep`, `Glob` | none for `search` itself; `Grep` gives `grep`, `Glob` gives `glob` |
+| `search` | `Grep`, `Glob` | `grep`, `glob`; none for `search` itself in 1.0.95. `Grep` alone gives `grep`, `Glob` gives `glob` |
 | `execute` | `shell`, `Bash`, `powershell` | `bash`, `read_bash`, `stop_bash`, `list_bash` |
 | `agent` | `custom-agent`, `Task` | `task`, `read_agent`, `list_agents`, `write_agent` |
 | `web` | `WebSearch`, `WebFetch` | none in offline mode (web tools are disabled offline); online behavior not probed |
-| `todo` | `TodoWrite` | none (**observed** 1.0.89); omitting `tools` includes `update_todo` |
+| `todo` | `TodoWrite` | `update_todo`; none in 1.0.95 |
 | (omitted) | — | every tool, including `task`, `grep`, `glob`, `update_todo`, and `fetch_copilot_cli_documentation` |
 
 The CLI always adds `skill` and `sql`. MCP tools are written `server/tool` or `server/*`. VS Code also accepts its own fully qualified names, such as `search/codebase`; the CLI grants nothing for those.
@@ -94,7 +94,7 @@ A `SKILL.md` with missing frontmatter, invalid YAML, or a duplicate key does not
 - **Allowed fields.** Only `$schema`, `name`, `version`, `description`, `author` (`name`, `email`, `url`), `homepage`, `repository`, `license`, `keywords`, and `extensions` are allowed. Other fields are ignored, including `agents` and `skills`.
 - **Name rules.** The name uses lowercase letters, digits, `-`, and `.`. It starts and ends alphanumeric, with no `--` or `..`.
 - **Fixed locations.** Skills go in `skills/`; MCP servers in a root `mcp.json` with its own `$schema`. Copilot-only components live under `com.github.copilot/`: `agents/`, `commands/`, `rules/`, `hooks/hooks.json`, `lsp.json`, and `extensions/` (CLI 1.0.79+). Since CLI 1.0.80 these are not read from the plugin root.
-- **Encoding.** Save JSON manifests as UTF-8 without a byte-order mark. With a BOM in `plugin.json`, Copilot CLI 1.0.89 still loads the plugin's skills but none of its agents (**observed**).
+- **Encoding.** Save JSON manifests as UTF-8 without a byte-order mark. Copilot CLI rejects a `marketplace.json` that has one (**observed** 1.0.124). With a BOM in `plugin.json`, versions before 1.0.107 load the plugin's skills but none of its agents (**observed** 1.0.95).
 
 ### Marketplace (`.github/plugin/marketplace.json`)
 
@@ -109,13 +109,15 @@ A `SKILL.md` with missing frontmatter, invalid YAML, or a duplicate key does not
 }
 ```
 
+The CLI looks for this file only at the root of the repository or folder that a user adds, as `marketplace.json` or in `.plugin/`, `.github/plugin/` or `.claude-plugin/` (**observed** 1.0.124). `source` is relative to that root, so a plugin in a subfolder has `"source": "./team-tools"`.
+
 Marketplace and plugin entry names allow letters, digits, hyphens, and dots. The CLI rejects underscores and entries without `source` (**observed**). An entry whose `source` directory is missing fails at install time.
 
 ### Install and invoke
 
 | Surface | Install | Invoke |
 |---|---|---|
-| Copilot CLI | `copilot plugin marketplace add /absolute/path` (use an absolute path; a relative path such as `owner/repo` or `./name` can be read as a GitHub source), then `copilot plugin install <plugin>@<marketplace>`; or `copilot --plugin-dir <dir>` for one session | `/agent` or `copilot --agent <plugin>:<id> -p "..."`; skills through `/skills` or by name in a prompt |
+| Copilot CLI | `copilot plugin marketplace add /absolute/path` (or `./name` from 1.0.110; `owner/repo` is read as a GitHub repository), then `copilot plugin install <plugin>@<marketplace>`; or `copilot --plugin-dir <dir>` for one session | `/agent` or `copilot --agent <plugin>:<id> -p "..."`; skills through `/skills` or by name in a prompt |
 | VS Code | Add the repository to `chat.plugins.marketplaces` and install it from the Extensions view (`@agentPlugins`), or list a local folder in `chat.pluginLocations` | Agent picker in Chat; skills as `/<skill-name>` or chosen automatically |
 | Cloud agent | Commit to `.github/agents/` and `.github/skills/` on the default branch | Agent picker when starting a task or assigning an issue |
 
@@ -221,10 +223,11 @@ if __name__ == "__main__":
 | Symptom | Likely cause | Fix |
 |---|---|---|
 | Agent missing from `/agent` | No `description`, invalid YAML (often an unquoted description), or a root `agents/` folder in an Agent Plugins 1.0 plugin | Run the validator; double-quote descriptions; move agents to `com.github.copilot/agents/` |
-| Every plugin agent missing, skills fine | `plugin.json` saved with a UTF-8 byte-order mark | Save it as UTF-8 without a BOM |
+| Every plugin agent missing, skills fine | `plugin.json` saved with a UTF-8 byte-order mark, in Copilot CLI before 1.0.107 | Save it as UTF-8 without a BOM |
+| `marketplace add` fails with `File not found: marketplace.json, …` | The marketplace file is inside the plugin's folder, not at the root of the repository | Move it to `.github/plugin/` at the root and point `source` at the plugin's folder |
 | `No such agent: x` | Plugin agent selected without its namespace | Use `<plugin>:<id>` |
 | Skill missing from `/skills` | Name or description over its limit, missing frontmatter, invalid YAML, or a duplicate key | Run the validator; `copilot skill list` shows load failures in 1.0.89 |
-| Agent cannot search files in the CLI | `tools` lists `search` without `Grep` and `Glob` | Add both aliases; confirm with the probe |
+| Agent cannot search files in the CLI | `tools` has no `search`, or has it without `Grep` and `Glob` in a CLI before 1.0.107 | Add the aliases; confirm with the probe |
 | Works in the CLI but not in the cloud agent | The plugin is not loaded there, or the body exceeds 30,000 characters | Commit copies under `.github/` on the default branch; shorten the body |
 | Helper script fails on some machines | Bare-path invocation, newer Python syntax, or third-party imports | Invoke it through `python3`; test on the oldest interpreter; use the standard library |
 
@@ -235,6 +238,8 @@ python3 <skill-dir>/scripts/validate_copilot_customizations.py <plugin-or-repo> 
 python3 <skill-dir>/scripts/probe_copilot_cli.py <plugin-or-repo> --agent <id> [--json]
 # From this plugin's root (the tests live there, not in the skill folder):
 for v in 3.9 3.10 3.11 3.12 3.13 3.14 3.15; do uv run --no-project --python $v python -B -m unittest discover -s tests; done
+# After a Copilot CLI upgrade: do the entries marked "observed" still hold? Offline; names each one that changed.
+python3 tests/measure_copilot_cli.py
 ```
 
 Run the validator under the oldest supported Python as well: syntax checks of helper scripts on a newer interpreter are best-effort. The probe sets `COPILOT_HOME` to a temporary directory, `COPILOT_OFFLINE=true`, and `COPILOT_PROVIDER_BASE_URL` to a local recorder, so it does not use or change your Copilot settings or installed plugins (it still uses the CLI's package cache) and makes no network or model calls. It cannot test web tools, organization agents, VS Code, or the cloud agent. Report those as not verified unless you exercised them.
