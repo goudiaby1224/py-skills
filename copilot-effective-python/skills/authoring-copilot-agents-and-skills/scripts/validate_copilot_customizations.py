@@ -1015,10 +1015,12 @@ class Validator:
         """Check every agent file in an agents folder and its subfolders, and report duplicate agent IDs.
 
         For a plugin, plugin_folders holds all folders from which it loads agents: Copilot CLI looks only at
-        the files that lie directly in them.
+        the files that lie directly in them. A plain .md file in a subfolder counts as notes, not as an agent.
         """
         ids: Dict[str, Path] = {}
         for file in sorted(p for p in agents.rglob("*") if p.is_file() and p.suffix == ".md"):
+            if file.parent != agents and not file.name.endswith(".agent.md"):
+                continue
             if plugin_folders is not None and file.parent != agents:
                 if file.parent not in plugin_folders:
                     self.error(file, "Copilot CLI does not load agents from subfolders of a plugin's agents "

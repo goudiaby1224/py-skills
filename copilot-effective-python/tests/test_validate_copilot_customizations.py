@@ -480,6 +480,19 @@ class AgentTests(ValidatorCase):
             with self.subTest(given=given.name):
                 self.assertFinding(self.run_validator(given), "ERROR", "does not load agents from subfolders")
 
+    def test_notes_in_a_subfolder_are_not_agents(self) -> None:
+        text = "---\ndescription: x\n---\n\nBody.\n"
+        agents = self.root / ".github" / "agents"
+        legacy = self.root / "legacy"
+        write(legacy / "plugin.json", json.dumps({"name": "legacy", "version": "1.0.0", "description": "x"}))
+        for folder in (agents, legacy / "agents"):
+            write(folder / "reviewer.agent.md", text)
+            write(folder / "references" / "checklist.md", "# Checklist\n")
+        for given in (self.root, legacy):
+            with self.subTest(given="project" if given is self.root else "plugin"):
+                self.assertEqual(self.run_validator(given), [])
+                self.assertEqual(self.counts["agents"], 1)
+
     def test_incomplete_mcp_server_keeps_the_agent_from_loading(self) -> None:
         local, remote = "'command' (text), 'args' (a list)", "'url' (text)"
         cases = (('{command: x, args: []}', local), ('{type: local, command: x, tools: ["*"]}', local),
