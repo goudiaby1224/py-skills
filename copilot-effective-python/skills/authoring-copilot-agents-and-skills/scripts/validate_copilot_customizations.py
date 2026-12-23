@@ -672,6 +672,7 @@ class Validator:
         self.python_min = python_min
         self.counts = {"skills": 0, "agents": 0, "plugins": 0, "marketplaces": 0}
         self._seen: Set[Path] = set()
+        self._manifests: Dict[Path, Dict[str, Any]] = {}  # plugin.json files that were read, for the marketplace check
         self.base: Optional[Path] = None
         self._python_checked = 0
         self._python_unchecked = 0
@@ -1205,20 +1206,18 @@ class Validator:
                                  "secret; reference an environment variable instead", line)
 
     # -- plugins ---------------------------------------------------------
-    def validate_plugin(self, root: Path) -> Optional[Dict[str, Any]]:
-        """Check a plugin's plugin.json and the skills and agents it loads.
-
-        Returns the manifest's data, or None when it was already checked or cannot be read as a JSON object.
-        """
+    def validate_plugin(self, root: Path) -> None:
+        """Check a plugin's plugin.json and the skills and agents it loads."""
         manifest = root / "plugin.json"
         if not self._once(manifest):
-            return None
+            return
         self.counts["plugins"] += 1
         data = self._load_json(manifest)
         if not isinstance(data, dict):
             if data is not None:
                 self.error(manifest, "plugin.json must contain a JSON object")
-            return None
+            return
+        self._manifests[manifest.resolve()] = data
         agent_plugins = AP_SCHEMA.fullmatch(str(data.get("$schema")))
         if agent_plugins:
             skills_dirs, agents_dirs = self._ap_layout(root, manifest, data, version=agent_plugins.group(1))
@@ -1230,7 +1229,6 @@ class Validator:
         for agents in agents_dirs:
             if agents.is_dir():
                 self.validate_agents_dir(agents, require_suffix=True)
-        return data
 
     def _ap_layout(self, root: Path, manifest: Path, data: Dict[str, Any],
                    version: str) -> Tuple[List[Path], List[Path]]:
@@ -1415,10 +1413,9 @@ class Validator:
         if not manifest.is_file():
             self.warning(path, f"{label}.source {source!r} has no root plugin.json")
             return
-        plugin = self.validate_plugin(plugin_root)
-        if plugin is None:
-            plugin = self._load_json(manifest) if manifest.is_file() else None
-        if isinstance(plugin, dict):
+        self.validate_plugin(plugin_root)
+        plugin = self._manifests.get(manifest.resolve())  # missing when plugin.json is not a JSON object
+        if plugin is not None:
             self._compare_entry(path, label, entry, plugin)
 
     def _check_entry_name(self, path: Path, label: str, entry_name: Any, seen: Set[str]) -> None:

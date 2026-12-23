@@ -336,7 +336,8 @@ class SkillTests(ValidatorCase):
                 validator.validate_path(folder)
                 validator.finish()
                 self.assertFinding(validator.findings, "INFO", "only the syntax")
-                self.assertFinding(validator.findings, "INFO", "run each script's tests under Python {}.{}".format(*floor))
+                self.assertFinding(validator.findings, "INFO",
+                                   "run each script's tests under Python {}.{}".format(*floor))
 
     def test_nul_byte_script_reports_instead_of_crashing(self) -> None:
         folder = self.root / "a" / "nul"
@@ -589,6 +590,26 @@ class MarketplaceTests(ValidatorCase):
                     self.assertEqual(self.run_validator(given), [])
                     self.assertEqual((self.counts["marketplaces"], self.counts["plugins"]), (1, 1))
             path.unlink()
+
+    def test_broken_manifest_is_reported_once(self) -> None:
+        plugin = self.make_plugin()
+        market = {"name": "market", "owner": {"name": "Team"}, "plugins": [{"name": "demo", "source": "./plugin"}]}
+        listing = write(self.root / "marketplace.json", json.dumps(market))
+        for text, fragment in (("{", "invalid JSON"), ("[]", "must contain a JSON object")):
+            write(plugin / "plugin.json", text)
+            for given in (self.root, listing):
+                with self.subTest(text=text, given="root" if given is self.root else "file"):
+                    findings = self.run_validator(given)
+                    self.assertEqual(len([f for f in findings if fragment in f.message]), 1)
+
+    def test_entry_is_compared_with_a_plugin_that_was_already_checked(self) -> None:
+        plugin = self.make_plugin()
+        market = {"name": "market", "owner": {"name": "Team"}, "plugins": [{"name": "other", "source": "./plugin"}]}
+        listing = write(self.root / "marketplace.json", json.dumps(market))
+        validator = vcc.Validator((3, 9))
+        validator.validate_path(plugin)
+        validator.validate_path(listing)
+        self.assertFinding(validator.findings, "WARNING", "differs from plugin.json name")
 
     def test_file_below_the_root_of_its_repository(self) -> None:
         plugin = self.make_plugin()
