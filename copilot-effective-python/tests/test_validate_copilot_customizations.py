@@ -11,6 +11,7 @@ import contextlib
 import importlib.util
 import io
 import json
+import math
 import os
 import re
 import sys
@@ -216,6 +217,30 @@ class MiniYamlTests(unittest.TestCase):
         self.assertEqual(vcc.MiniYaml('description: "`code` skill"\n').parse(),
                          {"description": "`code` skill"})
 
+    def test_numbers_are_those_of_yaml_1_2(self) -> None:
+        for text, value in (("+1", 1), ("-0", 0), ("0x1F", 31), ("0o17", 15), ("0b11", 3), ("1.", 1.0), ("01.5", 1.5),
+                            ("1e3", 1000.0), ("-.5e+3", -500.0), (".inf", math.inf), ("-.INF", -math.inf),
+                            ("017", "017"), ("0777", "0777"), ("0x", "0x"), ("0o8", "0o8"), ("1_000", "1_000"),
+                            ("1e", "1e"), ("e3", "e3"), ("1.2.3", "1.2.3"), (".infinity", ".infinity"),
+                            ("-.nan", "-.nan"), ("2026-12-24", "2026-12-24")):
+            with self.subTest(text=text):
+                self.assertEqual(vcc.MiniYaml(f"key: {text}\n").parse(), {"key": value})
+        self.assertTrue(math.isnan(vcc.MiniYaml("key: .NaN\n").parse()["key"]))
+
+    def test_lines_inside_a_text(self) -> None:
+        for text, value in (("|\n  a\n  ---\n  ...\n  b", "a\n---\n...\nb\n"), ("a\n  b\n\n  c", "a b\nc"),
+                            ("a\n\n\n  b # note", "a\n\nb"), ("a\n  b\n\n  # note", "a b"), ("a\n\n", "a")):
+            with self.subTest(text=text):
+                self.assertEqual(vcc.MiniYaml(f"key: {text}\nlast: 1\n").parse(), {"key": value, "last": 1})
+
+    def test_forms_of_the_whole_frontmatter(self) -> None:
+        for text in ("{a: 1,\n b: [x]}", "a: 1\nb: [x]\n...", "a: 1\nb: [x]\n... # note\n\n"):
+            with self.subTest(text=text):
+                self.assertEqual(vcc.load_frontmatter(f"---\n{text}\n---\n")[0], {"a": 1, "b": ["x"]})
+        for text in ("just a text", "- a", "[a]"):
+            with self.subTest(text=text), self.assertRaisesRegex(vcc.YamlError, "must be a YAML mapping"):
+                vcc.load_frontmatter(f"---\n{text}\n---\n")
+
     def test_errors(self) -> None:
         cases = {
             "unclosed": "tools: [read, edit\n",
@@ -224,11 +249,24 @@ class MiniYamlTests(unittest.TestCase):
             "tab": "metadata:\n\towner: x\n",
             "indent": "name: a\n  extra: b\n",
             "escape": 'description: "bad \\q escape"\n',
+            "half a surrogate pair": 'description: "\\ud83d\\ude80"\n',  # what json.dumps writes for an emoji
+            "beyond Unicode": 'description: "\\U00110000"\n',
+            "control character": 'description: "a\x07b"\n',
+            "control character in a comment": "name: a # \x7f\n",
+            "duplicate in braces": 'metadata: {a: "1", "a": "2"}\n',
+            "comment inside a text": "name: a\n  # note\n  b\n",
+            "comment on the first line of a text": "name: a # note\n  b\n",
+            "comment on the second line of a text": "name: a\n  b # note\n  c\n",
+            "asterisk": "tools: *\n",
+            "asterisk in a list": "tools: [*]\n",
+            "asterisk in a block list": "globs:\n  - *.py\n",
+            "two documents": "a: 1\n...\nb: 2\n",
         }
         for label, text in cases.items():
             with self.subTest(label):
-                with self.assertRaises(vcc.YamlError):
+                with self.assertRaises(vcc.YamlError) as caught:
                     vcc.MiniYaml(text).parse()
+                self.assertNotIsInstance(caught.exception, vcc.YamlUnsupported)
 
     def test_value_that_starts_on_the_next_line(self) -> None:
         for text, value in (("[a, b]", ["a", "b"]), ('[\n    "a",\n    "b",\n  ]', ["a", "b"]), ("{a: b}", {"a": "b"}),
@@ -254,6 +292,8 @@ class MiniYamlTests(unittest.TestCase):
             'description: "quoted: colon # and hash"\nempty: ""\nsq: \'it\'\'s\'\n',
             'description:\n  "Use when: x\n  y"\ntools:\n  [\n    "read",\n    "edit",\n  ]\nplain:\n    one\n  two\n',
             "metadata:\n  { a: b }\nC#:\n  F#: 1\nitems:\n  -\n    [a]\n  -\n    b\n    c\n",
+            "text: |\n  a\n  ---\n  b\nplain: a\n  b\n\n  c\n\n\n  d # note\nlast: 1\n",
+            "{name: a,\n description: [b, c]}\n",
         ]
         for text in corpus:
             with self.subTest(text=text):
@@ -380,6 +420,13 @@ class SkillTests(ValidatorCase):
         self.assertFinding(findings, "WARNING", "byte-order mark")
         self.assertNoErrors(findings)
 
+    def test_one_unreadable_skill_does_not_hide_the_others(self) -> None:
+        write(self.root / "skills" / "a" / "SKILL.md", skill_md("a", "Use when \\ud83d\\ude80 flies."))
+        write(self.root / "skills" / "b" / "SKILL.md", skill_md("other"))
+        findings = self.run_validator(self.root / "skills")
+        self.assertFinding(findings, "ERROR", "stands for no character")
+        self.assertFinding(findings, "ERROR", "must match its directory name")
+
     def test_unsupported_yaml_is_a_warning(self) -> None:
         path = write(self.root / "a" / "anchor" / "SKILL.md",
                      "---\nname: &n anchor\ndescription: \"Use when anchors.\"\n---\nBody\n")
@@ -489,7 +536,8 @@ class AgentTests(ValidatorCase):
         return [f for f in self.agent(f"description: x\n{fields}", name=name) if f"{name}." in f.path]
 
     def test_values_that_keep_the_agent_from_loading(self) -> None:
-        cases = ("name:", "name: 7", "model:", "model: 7", "model: []", "model: [7]", "infer: text", "infer:",
+        cases = ("name:", "name: 7", "model:", "model: 7", "model: []", "model: [7]", 'model: [x, ""]',
+                 "infer: text", "infer:",
                  "strict-tools-list: text", "skills: demo", "skills:", 'skills: ["demo", 7]',
                  "model-policy: nonsense", "model-policy:", "reasoning-effort: 7", "reasoning-effort:",
                  "hooks: text", "hooks:", "hooks: {SessionStart: 7}", "hooks: {SessionStart: [7]}",
@@ -502,7 +550,7 @@ class AgentTests(ValidatorCase):
                 self.assertFinding(self.agent_findings(number, fields), "ERROR", "does not load the agent")
 
     def test_values_that_the_cli_accepts(self) -> None:
-        cases = ('skills: ["demo", "plugin:demo"]', "model: x\nmodel-policy: preferred", "model: [x, y]",
+        cases = ('skills: ["demo", "plugin:demo"]', "model: x\nmodel-policy: preferred", "model: [x, y]", 'model: ""',
                  "strict-tools-list: true", "reasoning-effort: max", "github: {}",
                  "github: {toolsets: [repos], permissions: {contents: read}}", "hooks: {}", "mcp-servers:",
                  "hooks:\n  SessionStart:\n    - type: command\n      command: ./start.sh")

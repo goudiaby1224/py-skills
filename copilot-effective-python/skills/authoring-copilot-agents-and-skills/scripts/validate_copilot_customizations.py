@@ -111,11 +111,14 @@ def js_length(text: str) -> int:
 # --------------------------------------------------------------------------
 # A small YAML subset parser for frontmatter (block maps and sequences, flow
 # collections, quoted, plain, and block scalars). Results do not depend on
-# whether PyYAML is installed. Scalars follow the YAML 1.2 core schema.
+# whether PyYAML is installed. Scalars follow the YAML 1.2 core schema, as in
+# Copilot CLI: 1e3 and 0x1F are numbers, 017 and yes are texts.
 # --------------------------------------------------------------------------
 
-_INT = re.compile(r"^[-+]?[0-9]+$")
-_FLOAT = re.compile(r"^[-+]?(?:[0-9]+\.[0-9]*|\.[0-9]+)(?:[eE][-+]?[0-9]+)?$")
+_INT = re.compile(r"[-+]?(?:0|[1-9][0-9]*|0x[0-9A-Fa-f]+|0o[0-7]+|0b[01]+)")
+_FLOAT = re.compile(r"[-+]?(?:[0-9]+\.[0-9]*|\.[0-9]+)(?:[eE][-+]?[0-9]+)?|[-+]?[0-9]+[eE][-+]?[0-9]+"
+                    r"|[-+]?\.(?:inf|Inf|INF)|\.(?:nan|NaN|NAN)")
+_CONTROL = re.compile("[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x84\x86-\x9f\ufffe\uffff]")  # YAML forbids them everywhere
 
 
 def _typed(text: str) -> Any:
@@ -125,10 +128,10 @@ def _typed(text: str) -> Any:
         return True
     if text in ("false", "False", "FALSE"):
         return False
-    if _INT.match(text):
-        return int(text)
-    if _FLOAT.match(text):
-        return float(text)
+    if _INT.fullmatch(text):
+        return int(text, 0)
+    if _FLOAT.fullmatch(text):
+        return float(re.sub(r"\.(?=[in])", "", text.lower()))  # Python writes .inf and .nan without the dot
     return text
 
 
@@ -155,7 +158,11 @@ def _decode_double(text: str, lineno: int) -> str:
         width = {"x": 2, "u": 4, "U": 8}.get(nxt)
         digits = text[i + 2:i + 2 + width] if width else ""
         if width and len(digits) == width and re.match(r"^[0-9A-Fa-f]+$", digits):
-            out.append(chr(int(digits, 16)))
+            code = int(digits, 16)
+            if code > 0x10FFFF or 0xD800 <= code <= 0xDFFF:
+                raise YamlError(f"'\\{nxt}{digits}' stands for no character in YAML; write an emoji itself, "
+                                "or like '\\U0001F680'", lineno)
+            out.append(chr(code))
             i += 2 + width
             continue
         raise YamlError(f"invalid escape sequence '\\{nxt}' in a double-quoted scalar", lineno)
@@ -188,6 +195,7 @@ def _strip_comment(text: str) -> str:
 
 class MiniYaml:
     def __init__(self, source: str, first_line: int = 2) -> None:
+        self.source = source
         self.lines: List[Tuple[int, int, str]] = []  # (lineno, indent, raw text)
         for offset, raw in enumerate(source.split("\n")):
             raw = raw.rstrip("\r")
@@ -195,6 +203,9 @@ class MiniYaml:
             stripped = raw.lstrip(" ")
             if raw.strip() and "\t" in raw[:len(raw) - len(raw.lstrip())]:
                 raise YamlError("tab characters are not allowed in YAML indentation", lineno)
+            control = _CONTROL.search(raw)
+            if control:
+                raise YamlError(f"control character {control.group()!r} is not allowed in YAML", lineno)
             self.lines.append((lineno, len(raw) - len(stripped), raw))
         self.pos = 0
 
@@ -208,13 +219,18 @@ class MiniYaml:
 
     def parse(self) -> Any:
         """Parse the whole source; return its value, or None when it holds only blank lines and comments."""
+        end = next((i for i, (_, _, raw) in enumerate(self.lines) if re.match(r"(---|\.\.\.)(\s|$)", raw)), None)
+        if end is not None:  # an unindented "..." ends the YAML, and "---" starts another document
+            self.pos = end + 1
+            self._skip_blank()
+            if self.pos < len(self.lines) or self.lines[end][2].startswith("---"):
+                raise YamlError("multiple YAML documents in frontmatter", self.lines[end][0])
+            del self.lines[end:]
+            self.pos = 0
         self._skip_blank()
         if self.pos >= len(self.lines):
             return None
-        for _, _, raw in self.lines:
-            if raw.strip() in ("---", "..."):
-                raise YamlError("multiple YAML documents in frontmatter")
-        value = self._block(self.lines[self.pos][1])
+        value = self._nested(-1)
         self._skip_blank()
         if self.pos < len(self.lines):
             lineno, _, raw = self.lines[self.pos]
@@ -319,7 +335,7 @@ class MiniYaml:
     def _value(self, rest: str, indent: int, lineno: int) -> Any:
         rest = rest.strip()
         if rest.startswith(("&", "*")):
-            raise YamlUnsupported("anchors and aliases", lineno)
+            raise self._anchor_or_alias(rest, lineno)
         if rest.startswith("!"):
             tag, remainder = re.match(r"^(!<[^>]*>|!\S*)\s*(.*)$", rest).groups()
             if tag == "!!str" and remainder and not remainder.startswith(tuple("\"'|>[{")):
@@ -331,7 +347,7 @@ class MiniYaml:
             return self._flow(rest, lineno)
         if rest.startswith(tuple("\"'")):
             return self._quoted(rest, indent, lineno)
-        rest = _strip_comment(rest)
+        ended, rest = rest != _strip_comment(rest), _strip_comment(rest)  # a comment ends a plain text
         if rest:
             _check_plain_start(rest, lineno)
         if rest == "":
@@ -345,23 +361,36 @@ class MiniYaml:
         if re.search(r":(\s|$)", rest):
             raise YamlError("mapping values are not allowed here; quote values that "
                             "contain a colon followed by a space", lineno)
-        return self._plain_scalar(rest, indent)
+        return _typed(rest) if ended else self._plain_scalar(rest, indent)
 
-    def _plain_scalar(self, first: str, indent: int) -> Any:
-        """Join a plain scalar's continuation lines (indented deeper than indent) onto its first line."""
-        parts = [first]
-        while self.pos < len(self.lines):
-            nline, nind, nraw = self.lines[self.pos]
-            ntext = nraw.strip()
-            if not ntext or nind <= indent or ntext.startswith("#"):
+    def _anchor_or_alias(self, text: str, lineno: int) -> YamlError:
+        """Return the error for a value that starts with & or *; an alias is only valid if its anchor exists."""
+        name = re.match(r"[&*]([^\s,\[\]{}]*)", text).group(1)
+        if not name or text[0] == "*" and f"&{name}" not in self.source:
+            return YamlError(f"an unquoted value cannot start with {text[0]!r}; quote the value", lineno)
+        return YamlUnsupported("anchors and aliases", lineno)
+
+    def _plain_scalar(self, text: str, indent: int) -> Any:
+        """Join a plain scalar's continuation lines (indented deeper than indent) onto its first line, text.
+
+        A line break becomes a space, and each empty line in between becomes a line break.
+        """
+        first, ended = self.pos, False
+        while not ended:
+            following = next((i for i in range(self.pos, len(self.lines)) if self.lines[i][2].strip()), None)
+            if following is None:
                 break
-            if re.search(r":(\s|$)", ntext):
+            lineno, line_indent, raw = self.lines[following]
+            line = _strip_comment(raw.strip())
+            if line_indent <= indent or not line:
+                break
+            if re.search(r":(\s|$)", line):
                 raise YamlError("mapping values are not allowed here; quote values that "
-                                "contain a colon followed by a space", nline)
-            parts.append(_strip_comment(ntext))
-            self.pos += 1
-        joined = " ".join(parts)
-        return _typed(joined) if len(parts) == 1 else joined
+                                "contain a colon followed by a space", lineno)
+            text += ("\n" * (following - self.pos) or " ") + line
+            ended = line != raw.strip()
+            self.pos = following + 1
+        return _typed(text) if self.pos == first else text
 
     def _quoted(self, rest: str, indent: int, lineno: int) -> str:
         quote = rest[0]
@@ -499,8 +528,10 @@ class MiniYaml:
             if end < 0:
                 raise YamlError("unterminated quoted scalar in flow collection", lineno)
             return self._unquote(text[i:i + end + 1], lineno), i + end + 1
-        if ch in "&*!":
-            raise YamlUnsupported("anchors, aliases, and tags inside flow collections", lineno)
+        if ch in "&*":
+            raise self._anchor_or_alias(text[i:], lineno)
+        if ch == "!":
+            raise YamlUnsupported("tags inside flow collections", lineno)
         if ch in "`@%":
             _check_plain_start(text[i:], lineno)
         match = re.match(r"[^,\[\]{}:]*(?::(?!\s|,|\]|\})[^,\[\]{}:]*)*", text[i:])
@@ -524,6 +555,8 @@ class MiniYaml:
                 items.append(value)
             else:
                 key, value, i = self._flow_pair(text, i, lineno)
+                if key in mapping:
+                    raise YamlError(f"duplicate key {key!r}", lineno)
                 mapping[key] = value
             while i < len(text) and text[i] == " ":
                 i += 1
@@ -662,7 +695,7 @@ def _is_list_of(kind: type, value: Any) -> bool:
 
 
 def _is_model(value: Any) -> bool:
-    return _is_text(value) or (_is_list_of(str, value) and bool(value))
+    return _is_text(value) or (_is_list_of(str, value) and bool(value) and all(value))
 
 
 def _is_text_map(value: Any) -> bool:
@@ -682,7 +715,7 @@ FieldRules = Dict[str, Tuple[Callable[[Any], bool], str]]  # for each field: whi
 
 AGENT_VALUES: FieldRules = {
     "name": (_is_text, "a string"),
-    "model": (_is_model, "a string or a list of strings"),
+    "model": (_is_model, "a string or a list of strings that are not empty"),
     "model-policy": (lambda value: value in ("preferred", "required"), "'preferred' or 'required'"),
     "reasoning-effort": (_is_text, "a string"),
     "skills": (lambda value: _is_list_of(str, value), "a list of skill names"),
