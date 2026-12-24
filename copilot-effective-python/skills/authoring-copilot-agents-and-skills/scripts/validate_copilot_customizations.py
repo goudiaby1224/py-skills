@@ -179,23 +179,18 @@ def _check_plain_start(text: str, lineno: int) -> None:
     if text[:1] in ("`", "@", "%", ",", "]", "}"):
         raise YamlError(f"found character {text[0]!r} that cannot start an unquoted value; "
                         "quote the value", lineno)
-    if re.match(r"^[-?:](\s|$)", text):
+    if re.match(r"[-?:]([ \t]|$)", text):
         raise YamlError(f"an unquoted value cannot start with {text[0]!r} followed by a space "
                         "(read as YAML structure); quote the value", lineno)
 
 
 def _strip_comment(text: str) -> str:
-    """Remove a trailing ' #' comment outside quotes."""
-    quote = None
-    for i, ch in enumerate(text):
-        if quote:
-            if ch == quote:
-                quote = None
-        elif ch in "\"'" and (i == 0 or text[i - 1] in " [{,:"):
-            quote = ch
-        elif ch == "#" and (i == 0 or text[i - 1] in " \t"):
-            return text[:i].rstrip()
-    return text.rstrip()
+    """Remove a comment from text outside quotes: a # that follows a space, or stands first, starts one."""
+    return re.split(r"(?:^|[ \t])#", text, maxsplit=1)[0].rstrip()
+
+
+def _is_item(text: str) -> bool:
+    return text == "-" or text.startswith("- ")
 
 
 class MiniYaml:
@@ -244,11 +239,8 @@ class MiniYaml:
 
     def _block(self, indent: int) -> Any:
         self._skip_blank()
-        lineno, ind, raw = self.lines[self.pos]
-        text = raw.strip()
-        if text == "-" or text.startswith("- "):
-            return self._sequence(ind)
-        return self._mapping(ind)
+        _, ind, raw = self.lines[self.pos]
+        return self._sequence(ind) if _is_item(raw.strip()) else self._mapping(ind)
 
     def _mapping(self, indent: int) -> Dict[str, Any]:
         result: Dict[str, Any] = {}
@@ -262,7 +254,7 @@ class MiniYaml:
             if ind > indent:
                 raise YamlError("unexpected indentation", lineno)
             text = raw.strip()
-            if text == "-" or text.startswith("- "):
+            if _is_item(text):
                 raise YamlError("sequence item where a mapping key was expected", lineno)
             key, rest = self._split_key(text, lineno)
             if key in result:
@@ -278,15 +270,17 @@ class MiniYaml:
                 return result
             lineno, ind, raw = self.lines[self.pos]
             text = raw.strip()
-            if ind < indent or not (text == "-" or text.startswith("- ")):
+            if ind < indent or not _is_item(text):
                 if ind > indent:
                     raise YamlError("unexpected indentation", lineno)
                 return result
             if ind > indent:
                 raise YamlError("unexpected indentation", lineno)
             item = text[1:].strip()
-            if item == "-" or item.startswith("- "):
+            if _is_item(item):
                 raise YamlUnsupported("nested inline sequences ('- - item')", lineno)
+            if item.startswith("#"):
+                item = ""
             if not item:
                 self.pos += 1
                 self._skip_blank()
@@ -308,31 +302,28 @@ class MiniYaml:
         """Read a value that starts on the line below its key or dash: a block, a scalar, or a list in brackets."""
         lineno, child_indent, raw = self.lines[self.pos]
         text = raw.strip()
-        is_block = text == "-" or text.startswith("- ") or self._looks_like_key(text)
-        if is_block or not text.startswith(tuple("\"'[{")) and re.search(r":(\s|$)", _strip_comment(text)):
+        if _is_item(text) or self._looks_like_key(text) or text.startswith("? "):
             return self._block(child_indent)
         self.pos += 1
         return self._value(text, indent, lineno)
 
-    @staticmethod
-    def _looks_like_key(text: str) -> bool:
-        if text.startswith(tuple("\"'")):
-            quote = text[0]
-            end = text.find(quote, 1)
-            return end > 0 and text[end + 1:end + 2] == ":"
-        if text.startswith(tuple("[{")):
-            return False
-        match = re.match(r"^[^#\s][^:#]*?:(\s|$)", text)
-        return bool(match)
+    def _looks_like_key(self, text: str) -> bool:
+        """True if a line starts with "key:", so that a mapping starts there."""
+        if text.startswith(("\"", "'")):
+            end = self._closing_quote(text, text[0])
+            return end > 0 and re.match(r"[ \t]*:([ \t]|$)", text[end + 1:]) is not None
+        return not text.startswith(("[", "{")) and re.search(r":([ \t]|$)", _strip_comment(text)) is not None
 
     def _split_key(self, text: str, lineno: int) -> Tuple[str, str]:
-        if text.startswith(tuple("\"'")):
-            quote = text[0]
-            end = text.find(quote, 1)
-            if end < 0 or text[end + 1:end + 2] != ":":
+        if text.startswith("? "):
+            raise YamlUnsupported("keys that start with '? '", lineno)
+        if text.startswith(("\"", "'")):
+            end = self._closing_quote(text, text[0])
+            after = re.match(r"[ \t]*:(?:[ \t]+(.*)|$)", text[end + 1:]) if end > 0 else None
+            if not after:
                 raise YamlError("malformed quoted key", lineno)
-            return text[1:end], text[end + 2:].strip()
-        match = re.match(r"^([^:#][^:]*?):(?:\s+(.*)|$)", text)
+            return self._unquote(text[:end + 1], lineno), (after.group(1) or "").strip()
+        match = re.match(r"([^:#].*?):(?:[ \t]+(.*)|$)", text)  # a colon inside a key has no space after it
         if not match or text.startswith(tuple("[{&*!|>%@`")):
             raise YamlError(f"expected 'key: value', found {text[:60]!r}", lineno)
         return match.group(1).strip(), (match.group(2) or "").strip()
@@ -360,10 +351,10 @@ class MiniYaml:
             if self.pos < len(self.lines) and self.lines[self.pos][1] > indent:
                 return self._nested(indent)
             if (self.pos < len(self.lines) and self.lines[self.pos][1] == indent
-                    and self.lines[self.pos][2].strip().startswith("- ")):
+                    and _is_item(self.lines[self.pos][2].strip())):
                 return self._sequence(indent)
             return None
-        if re.search(r":(\s|$)", rest):
+        if re.search(r":([ \t]|$)", rest):
             raise YamlError("mapping values are not allowed here; quote values that "
                             "contain a colon followed by a space", lineno)
         return _typed(rest) if ended else self._plain_scalar(rest, indent)
@@ -389,7 +380,7 @@ class MiniYaml:
             line = _strip_comment(raw.strip())
             if line_indent <= indent or not line:
                 break
-            if re.search(r":(\s|$)", line):
+            if re.search(r":([ \t]|$)", line):
                 raise YamlError("mapping values are not allowed here; quote values that "
                                 "contain a colon followed by a space", lineno)
             text += ("\n" * (following - self.pos) or " ") + line
@@ -403,7 +394,7 @@ class MiniYaml:
         while True:
             end = self._closing_quote(buffer, quote)
             if end >= 0:
-                tail = _strip_comment(buffer[end + 1:])
+                tail = _strip_comment(buffer[end + 1:]).strip()
                 if tail:
                     raise YamlError(f"unexpected text after quoted scalar: {tail[:40]!r}", lineno)
                 return self._unquote(buffer[:end + 1], lineno)
@@ -483,64 +474,61 @@ class MiniYaml:
                 else:
                     text += line
                     previous_blank = False
-        return text if chomp == "-" else text + "\n"
+        return text if chomp == "-" or not body else text + "\n"
 
     def _flow(self, rest: str, lineno: int) -> Any:
-        buffer = rest if self._balanced(rest) else _strip_comment(rest)
-        while not self._balanced(buffer):
+        buffer, complete = self._flow_text(rest)
+        while not complete:
             if self.pos >= len(self.lines):
                 raise YamlError("did not find the closing bracket of a flow collection", lineno)
-            buffer += " " + _strip_comment(self.lines[self.pos][2].strip())
+            buffer, complete = self._flow_text(f"{buffer} {self.lines[self.pos][2].strip()}")
             self.pos += 1
         value, end = self._flow_value(buffer, 0, lineno)
-        tail = _strip_comment(buffer[end:])
+        tail = _strip_comment(buffer[end:]).strip()
         if tail:
             raise YamlError(f"unexpected text after flow collection: {tail[:40]!r}", lineno)
         return value
 
     @staticmethod
-    def _balanced(text: str) -> bool:
-        depth, quote, i = 0, None, 0
+    def _flow_text(text: str) -> Tuple[str, bool]:
+        """Return the text of a flow collection and whether its last bracket is there; if not, up to a comment."""
+        depth, quote, i = 0, "", 0
         while i < len(text):
             ch = text[i]
             if quote:
-                if quote == '"' and ch == "\\":
-                    i += 2
-                    continue
-                if ch == quote:
-                    quote = None
-            elif ch in "\"'":
+                if quote == '"' and ch == "\\" or quote == "'" and text[i:i + 2] == "''":
+                    i += 1  # the next character is escaped
+                elif ch == quote:
+                    quote = ""
+            elif ch in "\"'" and text[:i].rstrip()[-1] in "[{,:":  # inside a word, as in don't, it is a letter
                 quote = ch
+            elif ch == "#" and text[i - 1] in " \t[{,":
+                return text[:i].rstrip(), False
             elif ch in "[{":
                 depth += 1
             elif ch in "]}":
                 depth -= 1
                 if depth == 0:
-                    return True
+                    return text, True
             i += 1
-        return False
+        return text, False
 
     def _flow_value(self, text: str, i: int, lineno: int) -> Tuple[Any, int]:
-        while i < len(text) and text[i] == " ":
+        while text[i] == " ":
             i += 1
-        if i >= len(text):
-            raise YamlError("unexpected end of flow collection", lineno)
         ch = text[i]
         if ch in "[{":
             return self._flow_collection(text, i, lineno)
         if ch in "\"'":
             end = self._closing_quote(text[i:], ch)
-            if end < 0:
-                raise YamlError("unterminated quoted scalar in flow collection", lineno)
             return self._unquote(text[i:i + end + 1], lineno), i + end + 1
         if ch in "&*":
             raise self._anchor_or_alias(text[i:], lineno)
         if ch == "!":
             raise YamlUnsupported("tags inside flow collections", lineno)
-        if ch in "`@%":
-            _check_plain_start(text[i:], lineno)
-        match = re.match(r"[^,\[\]{}:]*(?::(?!\s|,|\]|\})[^,\[\]{}:]*)*", text[i:])
-        token = match.group(0) if match else ""
+        if ch in "`@%|>?:" or text.startswith("- ", i):
+            raise YamlError(f"found character {ch!r} that cannot start an unquoted value; quote the value", lineno)
+        token = re.match(r"[^,\[\]{}:]*(?::(?![ \t,\]}])[^,\[\]{}:]*)*", text[i:]).group()
         return _typed(token.strip()), i + len(token)
 
     def _flow_collection(self, text: str, i: int, lineno: int) -> Tuple[Any, int]:
@@ -555,9 +543,15 @@ class MiniYaml:
                 i += 1
             if i < len(text) and text[i] == closing:
                 return (items if ch == "[" else mapping), i + 1
+            if text.startswith(",", i):
+                raise YamlError("found ',' where a value was expected", lineno)
             if ch == "[":
-                value, i = self._flow_value(text, i, lineno)
+                value, end = self._flow_value(text, i, lineno)
+                if text[end:].lstrip().startswith(":"):  # "[a: b]" is a list with a mapping
+                    key, value, end = self._flow_pair(text, i, lineno)
+                    value = {key: value}
                 items.append(value)
+                i = end
             else:
                 key, value, i = self._flow_pair(text, i, lineno)
                 if key in mapping:

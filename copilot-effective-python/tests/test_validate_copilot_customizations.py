@@ -21,6 +21,7 @@ import textwrap
 import unittest
 from pathlib import Path
 from typing import Any, List, Optional
+from unittest import mock
 
 sys.dont_write_bytecode = True  # keep __pycache__ out of the shipped skill folder
 PLUGIN_ROOT = Path(__file__).resolve().parents[1]
@@ -228,9 +229,41 @@ class MiniYamlTests(unittest.TestCase):
                 self.assertEqual(vcc.MiniYaml(f"key: {text}\n").parse(), {"key": value})
         self.assertTrue(math.isnan(vcc.MiniYaml("key: .NaN\n").parse()["key"]))
 
+    def test_lists_in_brackets(self) -> None:
+        for text, value in (("[don't, it's]", ["don't", "it's"]), ("['it''s # ]', x] # c", ["it's # ]", "x"]),
+                            ('["a \\" ] b", c]', ['a " ] b', "c"]), ("[a#b, x?, -y, a:b]", ["a#b", "x?", "-y", "a:b"]),
+                            ("[a, b: 1]", ["a", {"b": 1}]), ("[a, # c]\n  b,\n  ]", ["a", "b"]),
+                            ("{a: , b, 'c' : d}", {"a": None, "b": None, "c": "d"})):
+            with self.subTest(text=text):
+                self.assertEqual(vcc.MiniYaml(f"key: {text}\nlast: 1\n").parse(), {"key": value, "last": 1})
+        for text in ("[a # c]", "[#1]", '["a",#1]', "{#a: 1}", "[:a]", "{a: :b}", "[?a]", "[> a]", "[|]", "[- a]",
+                     "[a, , b]", "[, a]", "{a: 1,, b: 2}", "[a}"):
+            with self.subTest(text=text), self.assertRaises(vcc.YamlError):
+                vcc.MiniYaml(f"key: {text}\n").parse()
+
+    def test_items_whose_dash_stands_alone(self) -> None:
+        for text, value in (("-\n  a", ["a"]), ("-\n- a", [None, "a"]), ("- a\n-", ["a", None]),
+                            ("-\n  a: 1\n  b: 2\n-\n  a: 3", [{"a": 1, "b": 2}, {"a": 3}])):
+            with self.subTest(text=text):
+                self.assertEqual(vcc.MiniYaml(f"key:\n{text}\nlast: 1\n").parse(), {"key": value, "last": 1})
+
+    def test_keys(self) -> None:
+        for text, key in (("a:b", "a:b"), ("'a b' ", "a b"), ('"a\\"b"', 'a"b'), ("a ", "a"), ("it's", "it's")):
+            with self.subTest(text=text):
+                self.assertEqual(vcc.MiniYaml(f"x: 1\n{text}: 2\n").parse(), {"x": 1, key: 2})
+                self.assertEqual(vcc.MiniYaml(f"x:\n  - {text}: 2\n").parse(), {"x": [{key: 2}]})
+        for text in ("? a\n: b", "x: 1\n? a\n: b"):
+            with self.subTest(text=text), self.assertRaises(vcc.YamlUnsupported):
+                vcc.MiniYaml(text).parse()
+
+    def test_a_hard_space_is_no_space(self) -> None:
+        with self.assertRaisesRegex(vcc.YamlError, "expected 'key: value'"):  # as when copied from a web page
+            vcc.MiniYaml("name: a\ndescription:\u00a0Use when x\n").parse()
+
     def test_lines_inside_a_text(self) -> None:
         for text, value in (("|\n  a\n  ---\n  ...\n  b", "a\n---\n...\nb\n"), ("a\n  b\n\n  c", "a b\nc"),
-                            ("a\n\n\n  b # note", "a\n\nb"), ("a\n  b\n\n  # note", "a b"), ("a\n\n", "a")):
+                            ("a\n\n\n  b # note", "a\n\nb"), ("a\n  b\n\n  # note", "a b"), ("a\n\n", "a"),
+                            ("|", ""), (">\n\n", ""), ("say 'a # b'", "say 'a")):
             with self.subTest(text=text):
                 self.assertEqual(vcc.MiniYaml(f"key: {text}\nlast: 1\n").parse(), {"key": value, "last": 1})
 
@@ -241,6 +274,26 @@ class MiniYamlTests(unittest.TestCase):
         for text in ("just a text", "- a", "[a]"):
             with self.subTest(text=text), self.assertRaisesRegex(vcc.YamlError, "must be a YAML mapping"):
                 vcc.load_frontmatter(f"---\n{text}\n---\n")
+
+    def test_every_error_has_its_message(self) -> None:
+        for text, message in (
+                ("  a: 1\nb: 2", "unexpected content: 'b: 2'"), ("a:\n    b: 1\n  c: 2", "unexpected indentation"),
+                ("- [a]\n  b: 1", "unexpected indentation"), ("- [a]\n  - b", "unexpected indentation"),
+                ("a: 1\n- b", "sequence item where a mapping key was expected"),
+                ("- - a", "nested inline sequences"), ("? a", "keys that start with '? '"),
+                ("x: 1\nnonsense", "expected 'key: value', found 'nonsense'"),
+                ('x: 1\n"a" b: 1', "malformed quoted key"), ('a: "x', "unterminated quoted scalar"),
+                ('a: "x" y', "unexpected text after quoted scalar: 'y'"),
+                ("a: [x] y", "unexpected text after flow collection: 'y'"),
+                ("a: |x", "invalid block scalar header '|x'"), ("a: [!!str x]", "tags inside flow collections"),
+                ("a: [x", "did not find the closing bracket"), ("a: [x}", "did not find expected ',' or ']'"),
+                ('a: {"x" y}', "expected ':' in flow mapping"),
+                ("a: [x,, y]", "found ',' where a value was expected")):
+            with self.subTest(text=text), self.assertRaises(vcc.YamlError) as caught:
+                vcc.MiniYaml(text).parse()
+            self.assertIn(message, str(caught.exception))
+        with self.assertRaisesRegex(vcc.YamlError, "no closing '---' line"):
+            vcc.load_frontmatter("---\na: 1\n")
 
     def test_errors(self) -> None:
         cases = {
@@ -295,6 +348,7 @@ class MiniYamlTests(unittest.TestCase):
             "metadata:\n  { a: b }\nC#:\n  F#: 1\nitems:\n  -\n    [a]\n  -\n    b\n    c\n",
             "text: |\n  a\n  ---\n  b\nplain: a\n  b\n\n  c\n\n\n  d # note\nlast: 1\n",
             "{name: a,\n description: [b, c]}\n",
+            "a:\n-\n  b: 1\n  c: [don't, \"x\" ] # d\n-\n- d\ne: say 'f # g'\nh:i: |\n",
         ]
         for text in corpus:
             with self.subTest(text=text):
@@ -359,6 +413,39 @@ class SkillTests(ValidatorCase):
         """Return the findings about one skill with these fields, checked by its own path."""
         folder = write(skills / "demo" / "SKILL.md", skill_md("demo", extra=fields + "\n")).parent
         return self.run_validator(folder)
+
+    def test_who_may_start_a_skill(self) -> None:
+        for fields, level, message in (
+                ("user-invocable: 1", "ERROR", "user-invocable must be true or false"),
+                ("disable-model-invocation: yes", "ERROR", "disable-model-invocation must be true or false"),
+                ("user-invocable: false\ndisable-model-invocation: true", "WARNING", "makes the skill unusable")):
+            with self.subTest(fields=fields):
+                self.assertFinding(self.skill_findings(self.root / "skills", fields), level, message)
+
+    def test_skill_without_a_name_file_or_body(self) -> None:
+        for content, level, message in (
+                ("---\ndescription: Use when x.\n---\nBody\n", "ERROR", "'name' is required and must be a string"),
+                (skill_md("demo", body=" \n"), "WARNING", "instructions body is empty"),
+                (skill_md("demo", body="x\n" * 501), "WARNING", "keep SKILL.md under 500 lines")):
+            with self.subTest(message=message):
+                folder = write(self.root / "skills" / "demo" / "SKILL.md", content).parent
+                self.assertFinding(self.run_validator(folder), level, message)
+        validator = vcc.Validator((3, 9))
+        validator.validate_skill_dir(self.root)
+        self.assertFinding(validator.findings, "ERROR", "missing SKILL.md")
+
+    def test_two_skills_with_one_name(self) -> None:
+        for folder in ("demo", "group/demo"):
+            write(self.root / "skills" / folder / "SKILL.md", skill_md("demo"))
+        self.assertFinding(self.run_validator(self.root / "skills"), "ERROR", "duplicate skill name 'demo' (also in ")
+
+    def test_large_file_in_a_skill(self) -> None:
+        folder = write(self.root / "demo" / "SKILL.md", skill_md("demo")).parent
+        for size, expected in ((5 * 1024 * 1024, []), (5 * 1024 * 1024 + 1, ["bundled file exceeds 5 MB"])):
+            with self.subTest(size=size):
+                with open(folder / "model.bin", "wb") as file:
+                    file.truncate(size)
+                self.assertEqual([f.message for f in self.run_validator(folder)], expected)
 
     def test_wrong_values_count_more_in_a_plugin(self) -> None:
         plugin, project = self.make_plugin(), self.root / "project" / ".github"
@@ -468,8 +555,8 @@ class SkillTests(ValidatorCase):
                 self.assertEqual(self.link_findings(body + "\n"), [])
 
     def test_broken_links_between_the_examples(self) -> None:
-        for before in ("", "```\n[x](a.md)\n```\n", "<!-- [x](a.md)\n-->\n", "~~~\n```\n~~~\n", "1. ```\n   x\n   ```\n",
-                       "```x``` `y`\n"):
+        for before in ("", "```\n[x](a.md)\n```\n", "<!-- [x](a.md)\n-->\n", "~~~\n```\n~~~\n",
+                       "1. ```\n   x\n   ```\n", "```x``` `y`\n"):
             for link in ("[x](nope.md)", "[`code`](nope.md)", "[x](<nope.md>)", "[x](nope.md#part)"):
                 with self.subTest(before=before, link=link):
                     findings = self.link_findings(before + link + "\n")
@@ -564,6 +651,35 @@ class AgentTests(ValidatorCase):
         """Return only the findings about one more agent with these fields."""
         name = f"case-{number}"
         return [f for f in self.agent(f"description: x\n{fields}", name=name) if f"{name}." in f.path]
+
+    def test_fields_with_a_value_of_the_wrong_kind(self) -> None:
+        cases = (("argument-hint: [x]", "argument-hint must be a string"), ("agents: x", "agents must be a list of"),
+                 ("handoffs: x", "handoffs must be a list of mappings"),
+                 ("handoffs:\n  - {label: a, agent: b, prompt: c, send: 1}", "handoffs[0].send must be true or false"),
+                 ("mcp-servers: [x]", "mcp-servers must be a mapping"),
+                 ("mcp-servers: {api: x}", "mcp-servers.api must be a mapping"))
+        for number, (fields, message) in enumerate(cases):
+            with self.subTest(fields=fields):
+                self.assertFinding(self.agent_findings(number, fields), "ERROR", message)
+
+    def test_fields_that_are_valid_but_surprise(self) -> None:
+        cases = (("name: Other", "INFO", "is a display name; the agent ID is 'case-0'"),
+                 ("user-invocable: false\ndisable-model-invocation: true", "WARNING", "the agent unusable"),
+                 ("tools: []", "INFO", "so the agent has no tools"),
+                 ('tools: ["*", read]', "INFO", "'*' already grants every tool"),
+                 ("hooks: {sessionStart: []}", "INFO", "only the shape of hooks is checked"),
+                 ("mcp-servers: {}", "INFO", "is not used by VS Code and other IDEs"))
+        for number, (fields, level, message) in enumerate(cases):
+            with self.subTest(fields=fields):
+                self.assertFinding(self.agent_findings(number, fields), level, message)
+
+    def test_agent_without_instructions(self) -> None:
+        self.assertFinding(self.agent("description: x", body="\n"), "WARNING", "agent instructions body is empty")
+
+    def test_two_agents_with_one_id(self) -> None:
+        for name in ("helper.agent.md", "helper.md"):
+            write(self.root / "agents" / name, agent_md("description: x"))
+        self.assertFinding(self.run_validator(self.root / "agents"), "ERROR", "duplicate agent ID 'helper' (also ")
 
     def test_values_that_keep_the_agent_from_loading(self) -> None:
         cases = ("name:", "name: 7", "model:", "model: 7", "model: []", "model: [7]", 'model: [x, ""]',
@@ -847,6 +963,25 @@ class PluginTests(ValidatorCase):
         self.assertFinding(findings, "INFO", "VS Code documents only Agent Plugins 1.0")
         self.assertEqual(self.counts["agents"], 1)
 
+    def test_manifest_values_of_the_wrong_kind(self) -> None:
+        author, keywords, extensions = "author may contain only", "keywords must be a list", "extensions must map"
+        for fields, message in (({"name": MISSING}, "'name' is required"), ({"name": 7}, "'name' is required"),
+                                ({"author": "me"}, author), ({"author": {"name": "x", "phone": "7"}}, author),
+                                ({"keywords": "x"}, keywords), ({"keywords": [7]}, keywords),
+                                ({"extensions": []}, extensions), ({"extensions": {"com.example": 7}}, extensions)):
+            with self.subTest(fields=fields):
+                manifest = dict({"$schema": AP1, "name": "demo"}, **fields)
+                self.make_plugin({key: value for key, value in manifest.items() if value is not MISSING})
+                self.assertFinding(self.run_validator(self.root / "plugin"), "ERROR", message)
+
+    def test_legacy_manifest_with_a_wrong_name_or_an_unknown_field(self) -> None:
+        for name in (None, 7, "Bad_Name", "n" * 65):
+            with self.subTest(name=name):
+                self.assertFinding(self.run_validator(self.make_legacy_plugin(name=name)), "ERROR",
+                                   "'name' is required: 1-64 lowercase letters")
+        findings = self.run_validator(self.make_legacy_plugin(flavor="mint"))
+        self.assertFinding(findings, "WARNING", "unknown plugin.json field 'flavor'")
+
     def test_text_fields_must_be_text(self) -> None:
         for field in ("version", "displayName", "privacyPolicyUrl", "termsOfServiceUrl"):
             with self.subTest(field=field):
@@ -881,13 +1016,21 @@ class PluginTests(ValidatorCase):
                 self.assertFinding(self.run_validator(plugin), "ERROR", right)
 
     def test_mcp_json(self) -> None:
+        plugin, web = self.make_plugin(), {"type": "sse", "url": "https://example.com"}
+        for server, message in (({"type": "stdio", "command": "../escape"}, "command must be a bare executable name"),
+                                ({"type": "streamable-http", "url": "http://example.com"}, "url must use HTTPS"),
+                                ({"type": "local", "command": "x"}, "type must be stdio, streamable-http, or sse"),
+                                ("x", "type must be stdio, streamable-http, or sse"),
+                                (dict(web, headers=["X: 1"]), "headers must be a mapping"),
+                                (dict(web, headers={"Authorization": "Bearer x"}), "must not carry credentials")):
+            with self.subTest(server=server):
+                write(plugin / "mcp.json", json.dumps({"$schema": AP1_MCP, "mcpServers": {"s": server}}))
+                self.assertFinding(self.run_validator(plugin), "ERROR", message)
+
+    def test_mcp_file_with_a_dot(self) -> None:
         plugin = self.make_plugin()
-        write(plugin / "mcp.json", json.dumps({"$schema": AP1_MCP, "mcpServers": {
-            "s": {"type": "stdio", "command": "../escape"},
-            "h": {"type": "streamable-http", "url": "http://example.com"}}}))
-        findings = self.run_validator(plugin)
-        self.assertFinding(findings, "ERROR", "bare executable name")
-        self.assertFinding(findings, "ERROR", "must use HTTPS")
+        write(plugin / ".mcp.json", "{}")
+        self.assertFinding(self.run_validator(plugin), "WARNING", ".mcp.json is ignored")
 
 
 class MarketplaceTests(ValidatorCase):
@@ -976,6 +1119,24 @@ class MarketplaceTests(ValidatorCase):
         self.assertFinding(findings, "ERROR", "does not exist")
         self.assertFinding(findings, "WARNING", "differs from plugin.json name")
 
+    def test_marketplace_that_is_no_object_or_lists_none(self) -> None:
+        path = write(self.root / "other" / "marketplace.json", "[]")
+        self.assertFinding(self.run_validator(path), "ERROR", "marketplace.json must contain a JSON object")
+        self.assertFinding(self.list_plugin(plugins=["x"]), "ERROR", "plugins[0] must be an object")
+
+    def test_two_plugins_with_one_name(self) -> None:
+        self.make_plugin()
+        remote = {"source": "github", "repo": "a/b"}
+        findings = self.list_plugin(plugins=[{"name": "demo", "source": source} for source in ("./plugin", remote)])
+        self.assertFinding(findings, "ERROR", "duplicate plugin name 'demo'")
+        self.assertFinding(findings, "INFO", "plugins[1].source is a remote source")
+
+    def test_entry_with_another_version_than_the_plugin(self) -> None:
+        self.make_plugin()
+        self.assertEqual(self.list_plugin({"version": "1.0.0"}), [])
+        self.assertFinding(self.list_plugin({"version": "2.0.0"}), "WARNING",
+                           "version '2.0.0' differs from plugin.json version '1.0.0'")
+
     def test_plugin_without_a_manifest_is_checked_all_the_same(self) -> None:
         write(self.root / "plugin" / "skills" / "demo" / "SKILL.md", skill_md("other"))
         write(self.root / "plugin" / "agents" / "helper.agent.md", agent_md("name: x"))
@@ -1062,6 +1223,13 @@ class RepositoryTests(ValidatorCase):
         self.assertFinding(self.run_validator(self.root), "WARNING", "no Copilot agents")
         self.assertFinding(self.run_validator(self.root / "none"), "ERROR", "path does not exist")
         self.assertFinding(self.run_validator(write(self.root / "x.txt", "x")), "ERROR", "unrecognized file")
+
+    def test_files_that_cannot_be_read(self) -> None:
+        path = write(self.root / "helper.agent.md", agent_md("description: x"))
+        with mock.patch.object(Path, "read_bytes", side_effect=PermissionError("denied")):
+            self.assertFinding(self.run_validator(path), "ERROR", "cannot read file: denied")
+        path.write_bytes("---\ndescription: caf\u00e9\n---\nWork.\n".encode("latin-1"))
+        self.assertFinding(self.run_validator(path), "ERROR", "file is not valid UTF-8")
 
     def test_paths_from_the_current_folder(self) -> None:
         write(self.root / "skills" / "demo" / "SKILL.md", skill_md("demo"))
