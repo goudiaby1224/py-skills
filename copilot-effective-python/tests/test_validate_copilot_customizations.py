@@ -17,7 +17,7 @@ import tempfile
 import textwrap
 import unittest
 from pathlib import Path
-from typing import List, Optional
+from typing import Any, List, Optional
 
 sys.dont_write_bytecode = True  # keep __pycache__ out of the shipped skill folder
 PLUGIN_ROOT = Path(__file__).resolve().parents[1]
@@ -34,6 +34,49 @@ AP1_1 = "https://agent-plugins.org/schemas/1.1.0/plugin.schema.json"
 AP1_MCP = "https://agent-plugins.org/schemas/1.0.0/mcp.schema.json"
 AP1_1_MCP = "https://agent-plugins.org/schemas/1.1.0/mcp.schema.json"
 GOOD_DESCRIPTION = "Use when testing the validator against a realistic skill description."
+MISSING = object()  # stands for a field that is left out
+SHA = "0123456789abcdef" * 2 + "01234567"
+# Values that make Copilot CLI 1.0.95 to 1.0.129 reject the whole marketplace, and values that it accepts.
+BAD_MARKET_FIELDS = {
+    "name": (MISSING, 7, "", "Bad_Market", ".a", "a.", "a..b", "a b", "n" * 65),
+    "owner": (MISSING, None, "Team", {}, {"name": 7}, {"name": "x", "email": 7}, {"name": "x", "email": "a@b"}),
+    "metadata": (None, "x", [], {"version": 1}, {"description": None}, {"pluginRoot": 7}),
+    "plugins": (MISSING, None, {}, "x"),
+}
+GOOD_MARKET_FIELDS = {
+    "name": ("a--b", "-a", "a.b", "1", "n" * 64, "Upper"),
+    "owner": ({"name": ""}, {"name": "x", "email": ""}, {"name": "x", "email": "o'brien+x@example.co.uk", "url": 7}),
+    "metadata": ({}, {"version": "1", "description": "x", "pluginRoot": ".", "other": 7}),
+    "unknown": (7,),
+}
+BAD_ENTRY_FIELDS = {
+    "name": (MISSING, None, "", "a_b", "a.", "n" * 65),
+    "source": (MISSING, None, 7, {}, [], {"repo": "a/b"}, {"source": "npm", "package": "x"}, {"source": "github"},
+               {"source": "github", "repo": "a"}, {"source": "github", "repo": "a/b/c"},
+               {"source": "github", "repo": "a/b", "ref": 1}, {"source": "github", "repo": "a/b", "sha": "main"},
+               {"source": "url", "url": "git@github.com:a/b.git"}, {"source": "url", "url": ""},
+               {"source": "git-subdir", "url": "https://example.com/x.git"},
+               {"source": "git-subdir", "url": "x", "path": "x"}),
+    "author": (None, "me", {}, {"name": 7}, {"name": "x", "email": "me"}, {"name": "x", "url": "example.com"}),
+    "homepage": (None, 7, "", "example.com", "https://", "https://a b"),
+    "repository": (None, {"url": "https://example.com"}, "git@github.com:a/b.git"),
+    "strict": (None, "yes"),
+    **{field: (None, 7) for field in ("description", "version", "license", "category")},
+    **{field: (None, "x", [7]) for field in ("keywords", "tags")},
+    **{field: (None, 7, {}, [7]) for field in ("commands", "agents", "skills")},
+    **{field: (None, 7, []) for field in ("hooks", "mcpServers", "lspServers")},
+}
+GOOD_ENTRY_FIELDS = {
+    "source": ({"source": "github", "repo": "a/b", "ref": "v1", "path": "x", "sha": SHA},
+               {"source": "url", "url": "https://example.com/x.git"},
+               {"source": "git-subdir", "url": "a/b", "path": "x"},
+               {"source": "git-subdir", "url": "git@github.com:a/b.git", "path": "x"}),
+    "author": ({"name": "x"}, {"name": "", "email": "me@example.com", "url": "https://example.com"}),
+    "homepage": ("https://example.com/a b?c#d", "HTTP://EXAMPLE.COM", "mailto:me@example.com"),
+    "keywords": ([], ["x"]), "strict": (False,), "unknown": (7,),
+    **{field: ("x", ["x"], []) for field in ("commands", "agents", "skills")},
+    **{field: ("x", {}) for field in ("hooks", "mcpServers", "lspServers")},
+}
 
 
 def write(path: Path, text: str) -> Path:
@@ -685,6 +728,78 @@ class PluginTests(ValidatorCase):
 
 
 class MarketplaceTests(ValidatorCase):
+    def list_plugin(self, entry: Optional[dict] = None, **fields: Any) -> List[vcc.Finding]:
+        """Check a marketplace that lists ./plugin, with these changes of the entry and of the file's own fields."""
+        listed = dict({"name": "demo", "source": "./plugin"}, **entry or {})
+        market = dict({"name": "market", "owner": {"name": "Team"},
+                       "plugins": [{key: value for key, value in listed.items() if value is not MISSING}]}, **fields)
+        write(self.root / ".github" / "plugin" / "marketplace.json",
+              json.dumps({key: value for key, value in market.items() if value is not MISSING}))
+        return self.run_validator(self.root)
+
+    def test_fields_that_make_the_cli_reject_the_marketplace(self) -> None:
+        self.make_plugin()
+        for field, values in BAD_MARKET_FIELDS.items():
+            for value in values:
+                with self.subTest(field=field, value=value):
+                    self.assertFinding(self.list_plugin(**{field: value}), "ERROR", f"'{field}'")
+        for field, values in BAD_ENTRY_FIELDS.items():
+            for value in values:
+                with self.subTest(entry_field=field, value=value):
+                    self.assertFinding(self.list_plugin({field: value}), "ERROR", f"plugins[0].{field}")
+
+    def test_fields_that_the_cli_accepts(self) -> None:
+        self.make_plugin()
+        for field, values in GOOD_MARKET_FIELDS.items():
+            for value in values:
+                with self.subTest(field=field, value=value):
+                    self.assertNoErrors(self.list_plugin(**{field: value}))
+        for field, values in GOOD_ENTRY_FIELDS.items():
+            for value in values:
+                with self.subTest(entry_field=field, value=value):
+                    self.assertNoErrors(self.list_plugin({field: value}))
+
+    def test_marketplace_without_plugins(self) -> None:
+        findings = self.list_plugin(plugins=[])
+        self.assertFinding(findings, "WARNING", "lists no plugins")
+        self.assertNoErrors(findings)
+
+    def test_untidy_names_get_a_warning(self) -> None:
+        self.make_plugin({"$schema": AP1, "name": "demo"})
+        self.assertFinding(self.list_plugin(name="Market"), "WARNING", "marketplace 'name' 'Market' should be")
+        self.assertFinding(self.list_plugin({"name": "a--b"}), "WARNING", "plugins[0].name 'a--b' should be")
+
+    def test_sources_start_at_plugin_root(self) -> None:
+        write(self.root / "plugins" / "demo" / "plugin.json", json.dumps({"$schema": AP1, "name": "demo"}))
+        for plugin_root, source in (("./plugins", "demo"), ("plugins", "./demo"), ("plugins/", "demo/"),
+                                    ("", "plugins/demo"), (".", "./plugins/demo"), ("plugins/demo", "")):
+            with self.subTest(plugin_root=plugin_root, source=source):
+                self.assertEqual(self.list_plugin({"source": source}, metadata={"pluginRoot": plugin_root}), [])
+                self.assertEqual(self.counts["plugins"], 1)
+        self.assertFinding(self.list_plugin({"source": "./plugins/demo"}, metadata={"pluginRoot": "plugins"}),
+                           "ERROR", "does not exist")
+
+    def test_source_outside_the_marketplace(self) -> None:
+        folder, self.root = self.root, self.root / "market"
+        write(folder / "outside" / "plugin.json", json.dumps({"$schema": AP1, "name": "demo"}))
+        for source, metadata in (("../outside", {}), ("./x/../../outside", {}), (str(folder / "outside"), {}),
+                                 ("outside", {"pluginRoot": ".."})):
+            with self.subTest(source=source):
+                self.assertFinding(self.list_plugin({"source": source}, metadata=metadata), "ERROR",
+                                   "outside the marketplace")
+                self.assertEqual(self.counts["plugins"], 0)
+
+    def test_link_inside_the_marketplace_may_point_outside(self) -> None:
+        folder, self.root = self.root, self.root / "market"
+        write(folder / "outside" / "plugin.json", json.dumps({"$schema": AP1, "name": "demo"}))
+        self.root.mkdir()
+        try:
+            (self.root / "plugin").symlink_to(folder / "outside", target_is_directory=True)
+        except OSError as exc:  # Windows without developer mode
+            self.skipTest(str(exc))
+        self.assertNoErrors(self.list_plugin())
+        self.assertEqual(self.counts["plugins"], 1)
+
     def test_marketplace_entries(self) -> None:
         self.make_plugin()
         write(self.root / ".github" / "plugin" / "marketplace.json", json.dumps({
@@ -693,7 +808,7 @@ class MarketplaceTests(ValidatorCase):
                         {"name": "missing-source"},
                         {"name": "nowhere", "source": "./nope"}]}))
         findings = self.run_validator(self.root)
-        self.assertFinding(findings, "ERROR", "marketplace 'name' is required")
+        self.assertFinding(findings, "ERROR", "marketplace 'name' must be")
         self.assertFinding(findings, "ERROR", "plugins[1].source is required")
         self.assertFinding(findings, "ERROR", "does not exist")
         self.assertFinding(findings, "WARNING", "differs from plugin.json name")
@@ -745,7 +860,7 @@ class MarketplaceTests(ValidatorCase):
     def test_only_the_file_that_the_cli_reads_is_checked(self) -> None:
         self.make_plugin()
         write(self.root / ".claude-plugin" / "marketplace.json", '{"name": "for another tool"}')
-        self.assertFinding(self.run_validator(self.root), "ERROR", "'plugins' must be a non-empty list")
+        self.assertFinding(self.run_validator(self.root), "ERROR", "'plugins' is required")
         write(self.root / ".github" / "plugin" / "marketplace.json", json.dumps({
             "name": "market", "owner": {"name": "Team"}, "plugins": [{"name": "demo", "source": "./plugin"}]}))
         self.assertEqual(self.run_validator(self.root), [])

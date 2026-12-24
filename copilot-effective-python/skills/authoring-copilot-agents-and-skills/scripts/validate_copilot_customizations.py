@@ -22,12 +22,14 @@ from __future__ import annotations
 import argparse
 import ast
 import json
+import os
 import re
 import sys
 import warnings
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Set, Tuple
+from urllib.parse import urlsplit
 
 AP1_SCHEMA = "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json"
 AP_SCHEMA = re.compile(r"https://agent-plugins\.org/schemas/(.*)/plugin\.schema\.json")
@@ -41,10 +43,11 @@ LEGACY_KEYS = {"name", "version", "description", "author", "homepage", "reposito
                "mcpServers", "lspServers", "extensions", "category", "tags"}
 AP1_PLUGIN_NAME = re.compile(r"^(?!.*(?:--|\.\.))[a-z0-9](?:[a-z0-9.-]*[a-z0-9])?$")
 LEGACY_PLUGIN_NAME = re.compile(r"^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?$")
-MARKET_NAME = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9.-]*[A-Za-z0-9])?$")
+MARKET_NAME = re.compile(r"(?!\.)(?!.*\.\.)[A-Za-z0-9.-]{1,64}(?<!\.)")
 SKILL_NAME = re.compile(r"^[a-z0-9]+(?:-[a-z0-9]+)*$")
 AGENT_FILE_CHARS = re.compile(r"^[A-Za-z0-9._-]+$")
 AGENT_FILE_STYLE = re.compile(r"^[a-z0-9]+(?:[.-][a-z0-9]+)*$")
+EMAIL = re.compile(r"(?!\.)(?!.*\.\.)[a-z0-9_'+.-]*[a-z0-9_+-]@(?:[a-z0-9][a-z0-9-]*\.)+[a-z]{2,}", re.I | re.A)
 
 SKILL_KEYS = {"name", "description", "license", "compatibility", "metadata",
               "allowed-tools", "argument-hint", "user-invocable",
@@ -559,10 +562,15 @@ def load_frontmatter(text: str) -> Tuple[Optional[Dict[str, Any]], str, str, int
 
 def _marketplace_root(path: Path) -> Path:
     """The folder that the sources in a marketplace file are relative to."""
-    folder = path.absolute().parent
+    folder = Path(os.path.abspath(path)).parent
     if folder.name == "plugin" and folder.parent.name == ".github":
         return folder.parent.parent
     return folder.parent if folder.name in (".plugin", ".claude-plugin") else folder
+
+
+def _source_folder(root: Path, plugin_root: str, source: str) -> Path:
+    """The folder of a plugin: its source starts at metadata.pluginRoot if the marketplace sets one."""
+    return Path(os.path.normpath(root / (f"{plugin_root}/{source}" if plugin_root else source)))
 
 
 def _repository_root(folder: Path) -> Optional[Path]:
@@ -654,7 +662,9 @@ def _is_github(value: Any) -> bool:
             and _is_text_map(value.get("permissions", {})))
 
 
-AGENT_VALUES: Dict[str, Tuple[Callable[[Any], bool], str]] = {
+FieldRules = Dict[str, Tuple[Callable[[Any], bool], str]]  # for each field: which values fit, and what it must be
+
+AGENT_VALUES: FieldRules = {
     "name": (_is_text, "a string"),
     "model": (_is_model, "a string or a list of strings"),
     "model-policy": (lambda value: value in ("preferred", "required"), "'preferred' or 'required'"),
@@ -684,6 +694,93 @@ def _mcp_server_needs(config: Dict[str, Any]) -> Optional[str]:
     else:
         return "type 'local', 'stdio', 'http' or 'sse'"
     return None if complete and _is_list_of(str, config.get("tools")) else needed
+
+
+# --------------------------------------------------------------------------
+# What the fields of a marketplace.json must hold. With one wrong value, null
+# included, Copilot CLI rejects the file and with it every plugin that it
+# lists (the same in 1.0.95, 1.0.108, 1.0.124 and 1.0.129).
+# --------------------------------------------------------------------------
+
+def _is_email(value: Any) -> bool:
+    return value == "" or _is_text(value) and bool(EMAIL.fullmatch(value))
+
+
+def _is_url(value: Any) -> bool:
+    if not _is_text(value):
+        return False
+    try:
+        parts = urlsplit(value.strip())
+    except ValueError:  # such as a host with an opening bracket only
+        return False
+    return bool(parts.scheme) and (parts.scheme not in ("http", "https") or bool(re.fullmatch(r"\S+", parts.netloc)))
+
+
+def _is_owner(value: Any) -> bool:
+    return isinstance(value, dict) and _is_text(value.get("name")) and _is_email(value.get("email", ""))
+
+
+def _is_author(value: Any) -> bool:
+    return _is_owner(value) and ("url" not in value or _is_url(value["url"]))
+
+
+def _is_market_metadata(value: Any) -> bool:
+    return isinstance(value, dict) and all(_is_text(value.get(key, "")) for key in ("version", "description",
+                                                                                   "pluginRoot"))
+
+
+def _is_market_name(value: Any) -> bool:
+    return _is_text(value) and bool(MARKET_NAME.fullmatch(value))
+
+
+def _is_text_or_texts(value: Any) -> bool:
+    return _is_text(value) or _is_list_of(str, value)
+
+
+def _is_text_or_object(value: Any) -> bool:
+    return isinstance(value, (str, dict))
+
+
+def _is_remote_source(value: Any) -> bool:
+    if not isinstance(value, dict) or not all(_is_text(value.get(key, "")) for key in ("ref", "path")):
+        return False
+    if not re.fullmatch(r"[0-9A-Fa-f]{40}", str(value.get("sha", "0" * 40))):
+        return False
+    kind, url = value.get("source"), value.get("url")
+    if kind == "github":
+        return bool(re.fullmatch(r"[^/]+/[^/]+", str(value.get("repo"))))
+    if kind == "git-subdir":  # its url may also be owner/repo or git@host:owner/repo.git
+        return bool(value.get("path")) and (_is_url(url) or bool(re.fullmatch(r"\S+/\S+", str(url))))
+    return kind == "url" and _is_url(url)
+
+
+_MARKET_NAME_RULE = (_is_market_name, "1-64 letters, digits, hyphens and single dots, with no dot at either end")
+_TEXT_RULE = (_is_text, "a string")
+_TEXTS_RULE = (lambda value: _is_list_of(str, value), "a list of strings")
+_URL_RULE = (_is_url, "a URL such as https://example.com")
+_PATHS_RULE = (_is_text_or_texts, "a string or a list of strings")
+_CONFIG_RULE = (_is_text_or_object, "a string or an object")
+MARKET_VALUES: FieldRules = {
+    "name": _MARKET_NAME_RULE,
+    "owner": (_is_owner, "an object with a string 'name' and, if given, a valid 'email'"),
+    "metadata": (_is_market_metadata, "an object whose 'version', 'description' and 'pluginRoot' are strings"),
+    "plugins": (lambda value: isinstance(value, list), "a list"),
+}
+ENTRY_VALUES: FieldRules = {
+    "name": _MARKET_NAME_RULE,
+    "source": (lambda value: _is_text(value) or _is_remote_source(value),
+               "a folder of the marketplace such as './my-plugin', {'source': 'github', 'repo': 'owner/repo'}, "
+               "{'source': 'url', 'url': URL} or {'source': 'git-subdir', 'url': URL, 'path': FOLDER}"),
+    "description": _TEXT_RULE, "version": _TEXT_RULE, "license": _TEXT_RULE, "category": _TEXT_RULE,
+    "author": (_is_author, "an object with a string 'name' and, if given, a valid 'email' and 'url'"),
+    "homepage": _URL_RULE, "repository": _URL_RULE,
+    "keywords": _TEXTS_RULE, "tags": _TEXTS_RULE,
+    "commands": _PATHS_RULE, "agents": _PATHS_RULE, "skills": _PATHS_RULE,
+    "hooks": _CONFIG_RULE, "mcpServers": _CONFIG_RULE, "lspServers": _CONFIG_RULE,
+    "strict": (_is_flag, "true or false"),
+}
+REQUIRED_IN_MARKETPLACE = {"name", "owner", "plugins", "source"}
+NOT_ADDED = "otherwise Copilot CLI rejects the whole marketplace"
 
 
 # --------------------------------------------------------------------------
@@ -1420,60 +1517,55 @@ class Validator:
             if data is not None:
                 self.error(path, "marketplace.json must contain a JSON object")
             return
-        self._check_marketplace_header(path, data)
-        plugins = data.get("plugins")
-        if not isinstance(plugins, list) or not plugins:
-            self.error(path, "'plugins' must be a non-empty list")
-            return
-        seen: Set[str] = set()
-        for index, entry in enumerate(plugins):
-            self._check_marketplace_entry(path, root, f"plugins[{index}]", entry, seen)
+        self._check_market_values(path, "marketplace '{}'", data, MARKET_VALUES)
+        plugins, names = data.get("plugins"), set()
+        for index, entry in enumerate(plugins if isinstance(plugins, list) else []):
+            label = f"plugins[{index}]"
+            if not isinstance(entry, dict):
+                self.error(path, f"{label} must be an object; {NOT_ADDED}")
+                continue
+            self._check_market_values(path, label + ".{}", entry, ENTRY_VALUES)
+            if _is_text(entry.get("name")) and entry["name"] in names:
+                self.error(path, f"duplicate plugin name {entry['name']!r}; {NOT_ADDED}")
+            names.add(str(entry.get("name")))
+            if _is_text(entry.get("source")):
+                self._check_local_plugin(path, label, entry, root, data.get("metadata"))
+            elif _is_remote_source(entry.get("source")):
+                self.info(path, f"{label}.source is a remote source; it was not validated locally")
+        if plugins == []:
+            self.warning(path, "the marketplace lists no plugins")
 
-    def _check_marketplace_header(self, path: Path, data: Dict[str, Any]) -> None:
+    def _check_market_values(self, path: Path, label: str, data: Dict[str, Any], rules: FieldRules) -> None:
+        """Report the fields of a marketplace file, or of one of its entries, that make Copilot CLI reject it."""
+        for key, (accepts, requirement) in rules.items():
+            if key in data and not accepts(data[key]):
+                self.error(path, f"{label.format(key)} must be {requirement}; {NOT_ADDED}")
+            elif key not in data and key in REQUIRED_IN_MARKETPLACE:
+                self.error(path, f"{label.format(key)} is required: {requirement}; {NOT_ADDED}")
         name = data.get("name")
-        if not isinstance(name, str) or not MARKET_NAME.match(name):
-            self.error(path, "marketplace 'name' is required: letters, digits, hyphens, and dots")
-        elif name != name.lower():
-            self.warning(path, "use a lowercase marketplace name; users type it in "
-                               "'plugin@marketplace'")
-        owner = data.get("owner")
-        if not isinstance(owner, dict) or not isinstance(owner.get("name"), str):
-            self.warning(path, "owner.name should identify the marketplace owner")
+        if _is_market_name(name) and not AGENT_FILE_STYLE.match(name):
+            self.warning(path, f"{label.format('name')} {name!r} should be lowercase words that are joined by single "
+                               "hyphens; users type it in 'plugin@marketplace'")
 
-    def _check_marketplace_entry(self, path: Path, root: Path, label: str, entry: Any, seen: Set[str]) -> None:
-        if not isinstance(entry, dict):
-            self.error(path, f"{label} must be an object")
+    def _check_local_plugin(self, path: Path, label: str, entry: Dict[str, Any], root: Path, metadata: Any) -> None:
+        """Check the plugin that an entry lists from a folder of the marketplace, and compare the two."""
+        plugin_root = metadata.get("pluginRoot", "") if _is_market_metadata(metadata) else ""
+        source, folder = entry["source"], _source_folder(root, plugin_root, entry["source"])
+        if root not in (folder, *folder.parents):
+            self.error(path, f"{label}.source {source!r} is outside the marketplace; Copilot CLI does not install "
+                             "the plugin")
             return
-        entry_name = entry.get("name")
-        self._check_entry_name(path, label, entry_name, seen)
-        source = entry.get("source")
-        if source is None:
-            self.error(path, f"{label}.source is required")
+        if not folder.is_dir():
+            self.error(path, f"{label}.source {source!r} does not exist relative to {self._rel(root / plugin_root)}")
             return
-        if not isinstance(source, str):
-            self.info(path, f"{label}.source is a remote source; it was not validated locally")
-            return
-        plugin_root = (root / source).resolve()
-        if not plugin_root.is_dir():
-            self.error(path, f"{label}.source {source!r} does not exist relative to "
-                             f"{self._rel(root)}")
-            return
-        manifest = plugin_root / "plugin.json"
+        manifest = folder / "plugin.json"
         if not manifest.is_file():
             self.warning(path, f"{label}.source {source!r} has no root plugin.json")
             return
-        self.validate_plugin(plugin_root)
+        self.validate_plugin(folder)
         plugin = self._manifests.get(manifest.resolve())  # missing when plugin.json is not a JSON object
         if plugin is not None:
             self._compare_entry(path, label, entry, plugin)
-
-    def _check_entry_name(self, path: Path, label: str, entry_name: Any, seen: Set[str]) -> None:
-        if not isinstance(entry_name, str) or not MARKET_NAME.match(entry_name):
-            self.error(path, f"{label}.name is required: letters, digits, hyphens, and dots")
-        elif entry_name in seen:
-            self.error(path, f"duplicate plugin name {entry_name!r}")
-        else:
-            seen.add(entry_name)
 
     def _compare_entry(self, path: Path, label: str, entry: Dict[str, Any], plugin: Dict[str, Any]) -> None:
         entry_name = entry.get("name")
