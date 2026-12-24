@@ -117,7 +117,7 @@ SKILL_CASES = (  # what the skill has, its folder, its name, its other frontmatt
     ("an unquoted [ at the start of its description", "bracket", "bracket", "description: [x starts it", DROPPED),
     ("an unquoted { at the start of its description", "brace", "brace", "description: {x starts it", DROPPED),
 )
-PROGRAM_PLACES = (  # where a plugin can define hooks and MCP servers; those of the first pair need the Agent Plugins format
+PROGRAM_PLACES = (  # where a plugin can define hooks and MCP servers; the first pair is for the Agent Plugins format
     ("com.github.copilot/hooks/hooks.json", "mcp.json"), ("hooks.json", ".mcp.json"),
     ("hooks/hooks.json", ".github/mcp.json"))
 PLACES = ("marketplace.json", ".plugin/marketplace.json", ".github/plugin/marketplace.json",
@@ -433,8 +433,8 @@ def program_facts(lab: Lab) -> List[Fact]:
             hook, server = (f"echo ran > '{mark}'" for mark in marks)
             write(plugin / places[0], json.dumps(
                 {"version": 1, "hooks": {"sessionStart": [{"type": "command", "bash": hook}]}}))
-            write(plugin / places[1], json.dumps(
-                {"$schema": MCP_SCHEMA, "mcpServers": {"s": {"type": "stdio", "command": "sh", "args": ["-c", server]}}}))
+            servers = {"s": {"type": "stdio", "command": "sh", "args": ["-c", server]}}
+            write(plugin / places[1], json.dumps({"$schema": MCP_SCHEMA, "mcpServers": servers}))
             run_cli(lab, "--plugin-dir", str(plugin), "-p", "Say one word.")
             expected = "starts" if (number == 0) == (schema == SCHEMA) else "does not start"
             facts += [Fact(f"program in {place} of {kind} plugins", expected, started(mark))
@@ -489,6 +489,28 @@ def skill_facts(lab: Lab) -> List[Fact]:
             facts.append(Fact(f"project's skill with {label}", LOADS, LOADS if name in of_project else DROPPED))
     return facts + [Fact("description that the CLI shows for a project's skill without one", SKILL_BODY,
                          of_project.get("untold", "none"))]
+
+
+def probe_facts(lab: Lab) -> List[Fact]:
+    """Measure what the probe relies on: where plugin.json may be, and how skills that fail to load are named."""
+    facts = []
+    for number, place in enumerate(probe.MANIFESTS):
+        plugin = lab.work / f"manifest-{number}"
+        write(plugin / place, json.dumps({"name": plugin.name, "version": "1.0.0", "description": "x"}))
+        add_agent(plugin, "valid", 'description: "x"', folder="agents")
+        facts.append(Fact(f"legacy plugin with {place}", LOADS, agent_outcome(lab, plugin, "valid")))
+    plugin, project = make_plugin(lab.work / "failing-plugin"), lab.work / "failing-project"
+    for kind, skill, cwd, options, expected in (
+            ("plugin", plugin / "skills" / "bare", lab.cwd, ("--plugin-dir", str(plugin)), "its full path"),
+            ("project", project / ".github" / "skills" / "bare", project, (), "a path relative to the project")):
+        write(skill / "SKILL.md", SKILL_BODY)
+        done = run_cli(lab._replace(cwd=cwd), *options, "skill", "list", "--json")
+        named = [failure.partition(": ")[0] for failure in probe.skill_load_failures(done.stdout + done.stderr)]
+        looks = {str(skill / "SKILL.md"): "its full path",
+                 str((skill / "SKILL.md").relative_to(skill.parents[2])): "a path relative to the project"}
+        facts.append(Fact(f"name of a {kind}'s skill that fails to load", expected,
+                          looks.get("".join(named), listing(set(named)))))
+    return facts
 
 
 def adding(lab: Lab, source: str) -> str:
@@ -610,8 +632,8 @@ def measure(copilot: str, work: Path) -> List[Fact]:
     lab.cwd.mkdir(parents=True)
     try:
         return (alias_facts(lab) + schema_facts(lab) + agent_facts(lab) + name_facts(lab) + hook_facts(lab)
-                + program_facts(lab) + skill_facts(lab) + skill_place_facts(lab) + marketplace_facts(lab)
-                + skill_list_facts(lab))
+                + program_facts(lab) + probe_facts(lab) + skill_facts(lab) + skill_place_facts(lab)
+                + marketplace_facts(lab) + skill_list_facts(lab))
     finally:
         server.shutdown()
         server.server_close()

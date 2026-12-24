@@ -10,13 +10,15 @@ import importlib.util
 import io
 import json
 import os
+import shutil
+import subprocess
 import sys
 import tempfile
 import threading
 import time
 import unittest
 from pathlib import Path
-from typing import Any, Dict, List, NamedTuple
+from typing import Any, Dict, List, NamedTuple, Optional
 from unittest import mock
 
 sys.dont_write_bytecode = True  # keep __pycache__ out of the shipped skill folder
@@ -36,7 +38,6 @@ import os
 import re
 import sys
 import time
-import urllib.request
 from pathlib import Path
 
 args, mode = sys.argv[1:], os.environ.get("FAKE_CLI", "")
@@ -49,31 +50,44 @@ if "--version" in args:
     sys.exit(print("GitHub Copilot CLI 9.9.9."))
 
 plugin = args[args.index("--plugin-dir") + 1] if "--plugin-dir" in args else ""
+manifest = {}
+for place in ("plugin.json", ".plugin/plugin.json", ".github/plugin/plugin.json", ".claude-plugin/plugin.json"):
+    if plugin and not manifest and Path(plugin, place).is_file():
+        manifest = json.loads(Path(plugin, place).read_text(encoding="utf-8"))
 rejected = mode.startswith("rejects the plugin")  # 1.0.124 does that silently, 1.0.129 says why
 if mode == "rejects the plugin and says why":
     print('Warning: Plugin manifest "plugin.json": field "author" must be an object (plugin rejected)', file=sys.stderr)
 
-loaded, broken = [], []
-for path in sorted(Path(plugin).glob("skills/*/SKILL.md" if plugin else ".github/skills/*/SKILL.md")):
-    (broken if "BROKEN" in path.read_text(encoding="utf-8") else loaded).append(path)
+loaded, broken = [], []  # paths are absolute, except for the project's own skills
+for root, places, source in ([(Path(plugin), "skills/*/SKILL.md", "plugin")] if plugin else
+                             [(Path(), ".github/skills/*/SKILL.md", "project"),
+                              (Path.cwd().parent, ".github/skills/*/SKILL.md", "inherited")]):
+    for path in sorted(root.glob(places)):
+        if "BROKEN" in path.read_text(encoding="utf-8"):
+            broken.append(path)
+        else:
+            loaded.append({"name": path.parent.name, "source": source})
 if rejected:
     loaded, broken = [], []
 if "skill" in args:
     if mode == "cannot list skills":
         sys.exit("error: no skills for you")
-    listed = [{"name": path.parent.name, "source": "plugin" if plugin else "project"} for path in loaded]
-    print(json.dumps(listed + [{"name": "of-copilot", "source": "builtin"}]))
-    if broken:  # a project's own skills with relative paths, a plugin's skills with absolute ones
+    print(json.dumps(loaded + [{"name": "of-copilot", "source": "builtin"}]))
+    if broken:
         print("✖ The following skills failed to load:", *(f"  • {path}: missing name" for path in broken),
               sep="\n", file=sys.stderr)
     sys.exit()
 
 agents, offered = {}, []
-prefix = json.loads(Path(plugin, "plugin.json").read_text(encoding="utf-8"))["name"] + ":" if plugin else ""
-for path in sorted(Path(plugin, "com.github.copilot" if plugin else ".github").glob("agents/*.agent.md")):
+folders = [Path(".github/agents"), Path(".claude/agents")]
+if plugin:
+    folders = [Path(plugin, "com.github.copilot/agents" if "$schema" in manifest else "agents")]
+for folder, path in ((folder, path) for folder in folders for path in sorted(folder.rglob("*.agent.md"))):
     _, head, body = path.read_text(encoding="utf-8").split("---\n", 2)
-    name = agent_id = prefix + path.name[:-len(".agent.md")]
-    if not plugin and re.search("^name: ", head, re.M):  # a project's agent goes by its display name and by its ID
+    name = agent_id = "--".join(path.relative_to(folder).parts)[:-len(".agent.md")]
+    if plugin:
+        name = agent_id = f"{manifest['name']}:{agent_id}"
+    elif re.search("^name: ", head, re.M):  # a project's agent goes by its display name and by its ID
         name = re.search("^name: (.*)$", head, re.M).group(1)
     agents[agent_id] = agents[name] = body
     if "disable-model-invocation: true" not in head:
@@ -89,6 +103,7 @@ if mode == "hangs":
 if mode == "finds no model":
     sys.exit("Could not connect to local model provider")
 
+import urllib.request  # here, because it is slow to load and most calls do without it
 TASK_TOOL = """Custom agent: Launch specialized agents in separate context windows for specific tasks.
 
 Available agent types:
@@ -102,7 +117,7 @@ system = "You are Copilot." if agent is None or mode == "forgets the instruction
 request = {
     "model": "gpt-4.1",
     "stream": True,
-    "messages": [{"role": "system", "content": system + "".join(f"<name>{p.parent.name}</name>" for p in loaded)},
+    "messages": [{"role": "system", "content": system + "".join(f"<name>{skill['name']}</name>" for skill in loaded)},
                  {"role": "user", "content": args[args.index("-p") + 1]}],
     "tools": [{"type": "function", "function": {"name": "view", "description": "View a file."}},
               {"type": "function", "function": {"name": "task", "description": TASK_TOOL}}],
@@ -136,12 +151,14 @@ class ProbeCase(unittest.TestCase):
     The project has the agent `helper` and the skill `shown`.
     """
 
+    SCHEMA = "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json"
+
     def setUp(self) -> None:
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.folder = Path(tmp.name).resolve()
         self.plugin, self.project = self.folder / "plugin", self.folder / "top" / "project"
-        self.write(self.plugin, "plugin.json", '{"name": "demo"}')
+        self.write(self.plugin, "plugin.json", json.dumps({"$schema": self.SCHEMA, "name": "demo"}))
         self.add_agent(self.plugin, "com.github.copilot/agents/normal")
         self.add_agent(self.plugin, "com.github.copilot/agents/manual", "disable-model-invocation: true\n")
         self.write(self.plugin, "skills/shown/SKILL.md", "---\nname: shown\n---\n")
@@ -256,28 +273,200 @@ class ProgramTests(ProbeCase):
         self.assertProbes(self.run_probe(self.plugin, "--run-programs"))
 
 
-class AgentBodyMarkerTests(unittest.TestCase):
+class InstructionTests(ProbeCase):
     """The probe recognizes an agent's instructions by one distinctive line of its file."""
 
-    def setUp(self) -> None:
-        tmp = tempfile.TemporaryDirectory()
-        self.addCleanup(tmp.cleanup)
-        self.root = Path(tmp.name)
+    def included(self, run: Run) -> Optional[bool]:
+        """Return whether the probe found the instructions in the prompt; None if it could not tell."""
+        return run.report["checks"]["agent_instructions_in_prompt"]
 
-    def write_agent(self, folder: str, body: str) -> None:
-        path = self.root / folder / "demo.agent.md"
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(f'---\ndescription: "Demo."\n---\n{body}', encoding="utf-8")
+    def test_finds_the_instructions_of_a_plugins_agent(self) -> None:
+        for agent in ("normal", "demo:normal", "manual"):
+            with self.subTest(agent=agent):
+                run = self.run_probe(self.plugin, "--agent", agent, "--json")
+                self.assertEqual((run.status, self.included(run)), (0, True))
+                self.assertEqual(run.report["agent"], f"demo:{agent.split(':')[-1]}")
 
-    def test_a_file_without_a_distinctive_line_falls_through_to_the_next_candidate(self) -> None:
-        self.write_agent("com.github.copilot/agents", "# Heading\n- a list item that is long enough to count\nshort\n")
-        self.write_agent("agents", "You are the demo agent that the fallthrough test looks for.\n")
-        marker = probe.agent_body_marker(self.root, "plugin:demo")
-        self.assertEqual(marker, "You are the demo agent that the fallthrough test looks for.")
+    def test_finds_the_instructions_of_a_projects_agent_wherever_it_is(self) -> None:
+        self.add_agent(self.project, ".github/agents/team/sub")
+        self.add_agent(self.project, ".claude/agents/claude")
+        self.add_agent(self.project, ".github/agents/named", "name: Shown Name\n")
+        for agent in ("helper", "team--sub", "claude", "named", "Shown Name"):
+            with self.subTest(agent=agent):
+                run = self.run_probe(self.project, "--agent", agent, "--json")
+                self.assertEqual((run.status, self.included(run)), (0, True))
+                self.assertEqual(run.report["agents"], ["helper", "Shown Name", "team--sub", "claude"])
 
-    def test_no_marker_when_no_candidate_file_has_a_distinctive_line(self) -> None:
-        self.write_agent("com.github.copilot/agents", "# Only a heading\nshort line\n")
-        self.assertIsNone(probe.agent_body_marker(self.root, "plugin:demo"))
+    def test_missing_instructions_fail_the_probe(self) -> None:
+        run = self.run_probe(self.plugin, "--agent", "normal", "--json", cli="forgets the instructions")
+        self.assertEqual((run.status, self.included(run)), (1, False))
+
+    def test_says_so_when_no_line_identifies_the_instructions(self) -> None:
+        # The file in agents/ belongs to another tool: in this format, Copilot CLI does not read it.
+        self.write(self.plugin, "com.github.copilot/agents/normal.agent.md",
+                   '---\ndescription: "x"\n---\n# Heading\n- a list item that is long enough to count\nshort\n')
+        self.write(self.plugin, "agents/normal.md", "You are an agent for quite another tool, not for this one.\n")
+        run = self.run_probe(self.plugin, "--agent", "normal", "--json")
+        self.assertEqual((run.status, self.included(run)), (0, None))
+        self.assertIn("instructions in system prompt: not checked",
+                      self.run_probe(self.plugin, "--agent", "normal").output)
+
+
+class SkillTests(ProbeCase):
+    BROKEN = "---\ndescription: BROKEN\n---\n"
+
+    def test_lists_the_skills_of_the_probed_folder_only(self) -> None:
+        self.write(self.project.parent, ".github/skills/inherited/SKILL.md", "---\nname: inherited\n---\n")
+        for root in (self.plugin, self.project):
+            with self.subTest(root=root.name):
+                run = self.run_probe(root, "--json")
+                self.assertEqual((run.status, run.report["skills"]), (0, ["shown"]))
+                self.assertEqual(run.report["checks"], {})
+
+    def test_a_skill_that_does_not_load_fails_the_probe(self) -> None:
+        for root, folder in ((self.plugin, "skills"), (self.project, ".github/skills")):
+            with self.subTest(root=root.name):
+                self.write(root, f"{folder}/wrong/SKILL.md", self.BROKEN)
+                run = self.run_probe(root, "--json")
+                self.assertEqual((run.status, run.report["skills"]), (1, ["shown"]))
+                [failure] = run.report["checks"]["skill_load_failures"]
+                self.assertIn(f"{folder}/wrong/SKILL.md: missing name", failure)
+
+    def test_a_broken_skill_above_the_project_is_only_named(self) -> None:
+        self.write(self.project.parent, ".github/skills/wrong/SKILL.md", self.BROKEN)
+        run = self.run_probe(self.project, "--json")
+        self.assertEqual((run.status, len(run.report["checks"]["skill_load_failures"])), (0, 1))
+
+    def test_a_skill_list_that_cannot_be_read_fails_the_probe(self) -> None:
+        shutil.rmtree(self.plugin / "skills")  # with skills, it would fail because none of them is listed
+        run = self.run_probe(self.plugin, "--json", cli="cannot list skills")
+        self.assertEqual(run.status, 1)
+        self.assertIn("no skills for you", run.report["checks"]["skill_list_error"])
+
+
+class NothingLoadedTests(ProbeCase):
+    """Copilot CLI rejects a plugin as a whole for one wrong field in plugin.json."""
+
+    def test_a_rejected_plugin_fails_the_probe(self) -> None:
+        only_agents, only_skills = self.folder / "only-agents", self.folder / "only-skills"
+        shutil.copytree(self.plugin, only_agents, ignore=shutil.ignore_patterns("skills"))
+        shutil.copytree(self.plugin, only_skills, ignore=shutil.ignore_patterns("com.github.copilot"))
+        for cli in ("rejects the plugin", "rejects the plugin and says why"):
+            for root in (self.plugin, only_agents, only_skills):
+                with self.subTest(cli=cli, root=root.name):
+                    run = self.run_probe(root, "--json", cli=cli)
+                    self.assertEqual((run.status, run.report["agents"], run.report["skills"]), (1, [], []))
+
+    def test_the_clis_reason_is_passed_on(self) -> None:
+        run = self.run_probe(self.plugin, cli="rejects the plugin and says why")
+        self.assertIn('field "author" must be an object (plugin rejected)', run.output)
+
+    def test_agents_that_only_users_can_select_are_not_missed(self) -> None:
+        shutil.rmtree(self.plugin / "skills")
+        for frontmatter in ("disable-model-invocation: true\n", "disable-model-invocation: true\ninfer: false\n"):
+            self.add_agent(self.plugin, "com.github.copilot/agents/normal", frontmatter)
+            run = self.run_probe(self.plugin, "--json")
+            self.assertEqual((run.status, run.report["agents"]), (0, []))
+
+    def test_an_empty_plugin_is_no_failure(self) -> None:
+        self.write(self.folder, "empty/plugin.json", '{"name": "empty"}')
+        self.assertEqual(self.run_probe(self.folder / "empty").status, 0)
+
+
+class InvocationTests(ProbeCase):
+    """How the probe calls the CLI, and what it does when a call goes wrong."""
+
+    def test_a_plugin_is_loaded_from_outside_with_a_throwaway_home(self) -> None:
+        run = self.run_probe(self.plugin, "--agent", "normal")
+        self.assertEqual(run.status, 0)
+        calls = [call for call in self.calls() if "--version" not in call["args"]]
+        self.assertGreater(len(calls), 2)
+        for call in calls:
+            self.assertEqual(call["args"][:3], ["--no-auto-update", "--plugin-dir", str(self.plugin)])
+            self.assertNotIn(str(self.folder), call["cwd"])
+            self.assertIn("copilot-probe-", call["settings"]["COPILOT_HOME"])
+            self.assertEqual(call["settings"]["COPILOT_AUTO_UPDATE"], "false")
+
+    def test_a_project_is_probed_from_inside(self) -> None:
+        self.assertEqual(self.run_probe(self.project, "--agent", "helper").status, 0)
+        self.assertEqual({call["cwd"] for call in self.calls()}, {str(self.project)})
+        self.assertEqual([call for call in self.calls() if "--plugin-dir" in call["args"]], [])
+
+    def test_finds_plugin_json_where_the_cli_does(self) -> None:
+        for number, place in enumerate((".plugin", ".github/plugin", ".claude-plugin")):
+            with self.subTest(place=place):
+                root = self.folder / f"legacy-{number}"
+                self.write(root, f"{place}/plugin.json", '{"name": "old"}')
+                self.add_agent(root, "agents/normal")
+                run = self.run_probe(root, "--agent", "normal", "--json")
+                self.assertEqual((run.status, run.report["agents"]), (0, ["old:normal"]))
+
+    def test_a_project_that_is_also_a_plugin_for_another_tool_stays_a_project(self) -> None:
+        self.write(self.project, ".claude-plugin/plugin.json", '{"name": "for-claude"}')
+        run = self.run_probe(self.project, "--agent", "helper", "--json")
+        self.assertEqual((run.status, run.report["mode"]), (0, "repository"))
+
+    def test_what_cannot_be_probed_ends_with_exit_status_2(self) -> None:
+        (self.folder / "neither").mkdir()
+        run = self.run_probe(self.folder / "neither")
+        self.assertEqual((run.status, run.output), (2, ""))
+        self.assertIn("plugin.json", run.errors)
+        run = self.run_probe(self.plugin, "--copilot", "no-such-copilot")
+        self.assertEqual((run.status, run.output), (2, ""))
+        self.assertIn("no-such-copilot", run.errors)
+
+    def test_a_call_that_takes_too_long_fails_the_probe(self) -> None:
+        run = self.run_probe(self.plugin, "--agent", "normal", "--timeout", "1", "--json", cli="hangs")
+        self.assertEqual(run.status, 1)
+        self.assertEqual(list(run.report["checks"]), ["timeout"])  # it does not say that the agent is missing
+
+    def test_a_proxy_does_not_hide_the_local_model(self) -> None:
+        dead = "http://127.0.0.1:9"
+        for others in ("", "example.com"):
+            with self.subTest(no_proxy=others):
+                run = self.run_probe(self.plugin, "--agent", "normal", http_proxy=dead, HTTP_PROXY=dead,
+                                     no_proxy=others, NO_PROXY=others)
+                self.assertEqual(run.status, 0)
+
+    def test_shows_what_the_cli_says_when_no_request_arrives(self) -> None:
+        run = self.run_probe(self.plugin, "--agent", "normal", cli="finds no model")
+        self.assertEqual(run.status, 1)
+        self.assertIn("Could not connect to local model provider", run.output)
+
+    def test_works_where_the_console_knows_only_ascii(self) -> None:
+        self.write(self.plugin, "skills/wr\u00f6ng/SKILL.md", SkillTests.BROKEN)
+        environment = {**os.environ, "LC_ALL": "C", "PYTHONUTF8": "0", "PYTHONCOERCECLOCALE": "0",
+                       "FAKE_CLI_CALLS": str(self.calls_file)}
+        environment.pop("PYTHONIOENCODING", None)
+        done = subprocess.run([sys.executable, "-B", str(SCRIPT), str(self.plugin), "--copilot", str(self.cli)],
+                              env=environment, capture_output=True, check=False)
+        self.assertEqual((done.returncode, done.stderr), (1, b""))
+        self.assertIn(b"skill_load_failures", done.stdout)
+
+
+class ReportTests(ProbeCase):
+    def test_reports_what_the_agent_gets(self) -> None:
+        report = self.run_probe(self.plugin, "--agent", "normal", "--json").report
+        self.assertEqual(report["agent_tools"], ["view", "task"])
+        self.assertEqual(report["skills_offered_to_agent"], ["shown"])
+        self.assertEqual(report["agent_exit_status"], 0)  # the CLI got the answer as a stream, as it asked
+        self.assertEqual(report["copilot_version"], "GitHub Copilot CLI 9.9.9.")
+
+    def test_text_for_people(self) -> None:
+        self.write(self.plugin, "skills/wrong/SKILL.md", SkillTests.BROKEN)
+        lines = self.run_probe(self.plugin, "--agent", "normal").output.splitlines()
+        self.assertEqual(lines[:-1], [
+            "Copilot CLI: GitHub Copilot CLI 9.9.9.",
+            f"Plugin: demo ({self.plugin})",
+            "Agents discovered: demo:normal",
+            "  (this CLI version lists only agents offered to the model; check others with --agent)",
+            "Plugin skills discovered (1): shown",
+            "Agent demo:normal:",
+            "  tools sent to the model: view, task",
+            "  instructions in system prompt: True",
+            "  skills offered: 1",
+        ])
+        self.assertIn("CHECK skill_load_failures: ", lines[-1])
 
 
 class IsolatedEnvTests(unittest.TestCase):
@@ -291,6 +480,13 @@ class IsolatedEnvTests(unittest.TestCase):
         self.assertEqual([name for name in yours if name in env], [])
         expected = {**kept, "COPILOT_HOME": "home", "COPILOT_OFFLINE": "true"}
         self.assertEqual({name: env[name] for name in expected}, expected)
+
+
+    def test_your_proxy_exceptions_stay(self) -> None:
+        for name in ("NO_PROXY", "no_proxy"):
+            with self.subTest(name=name), mock.patch.dict(os.environ, {name: "example.com"}, clear=True):
+                env = probe.isolated_env(Path("home"), 1234)
+                self.assertEqual((env["NO_PROXY"], env["no_proxy"]), ("example.com,127.0.0.1",) * 2)
 
 
 class AgentDiscoveryTests(ProbeCase):

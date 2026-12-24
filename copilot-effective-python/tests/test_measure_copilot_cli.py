@@ -7,9 +7,11 @@ from __future__ import annotations
 import contextlib
 import importlib.util
 import io
+import os
 import sys
 import unittest
 from pathlib import Path
+from unittest import mock
 
 sys.dont_write_bytecode = True
 SCRIPT = Path(__file__).resolve().with_name("measure_copilot_cli.py")
@@ -35,6 +37,15 @@ class ReportTests(unittest.TestCase):
             status = mcc.report([mcc.Fact("alias read", "view", "view")])
         self.assertEqual(status, 0)
         self.assertNotIn("CHANGED", out.getvalue())
+
+
+class IsolationTests(unittest.TestCase):
+    def test_your_own_cache_and_list_budget_do_not_count(self) -> None:
+        # In your cache folder, a CLI version given with --copilot would become the one that `copilot` starts.
+        with mock.patch.dict(os.environ, {"COPILOT_CACHE_HOME": "yours", "SKILL_CHAR_BUDGET": "30000"}):
+            env = mcc.isolated_env(Path("work"), 1234)
+        self.assertEqual(env["COPILOT_CACHE_HOME"], str(Path("work") / "cache"))
+        self.assertNotIn("SKILL_CHAR_BUDGET", env)
 
 
 class MainTests(unittest.TestCase):
