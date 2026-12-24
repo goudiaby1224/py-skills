@@ -123,6 +123,7 @@ These skills are focused development guides. They do not copy the chapters and d
 
 `VALIDATION.md` records what was checked and how:
 
+- what changed in version 2.1.0: a marketplace that can be added from GitHub, measured statements about Copilot CLI, a stricter validator, and agent runs that changed no skill
 - what changed in version 2.0.1: the bundled scripts' shape, a probe fix, and wording tests that added nothing
 - what changed in version 2.0.0, with the agent runs behind its code-shape guidance
 - the Python 3.9-3.15 review, with every version claim probed on real interpreters
