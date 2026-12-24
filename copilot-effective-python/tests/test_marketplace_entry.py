@@ -1,7 +1,7 @@
 """Check that this repository's marketplace file offers the plugin, at the plugin's own version.
 
 Copilot looks for the file at the root of the repository that a user adds, not inside the plugin folder.
-Skipped when the plugin folder stands alone, as in an installed copy.
+Skipped when the plugin folder stands alone, as in an installed copy, or in somebody else's repository.
 """
 import json
 import sys
@@ -12,9 +12,11 @@ sys.dont_write_bytecode = True
 PLUGIN_ROOT = Path(__file__).resolve().parents[1]
 REPOSITORY = PLUGIN_ROOT.parent
 MARKETPLACE = REPOSITORY / ".github" / "plugin" / "marketplace.json"
+README = REPOSITORY / "README.md"  # the one of this repository tells users to add the marketplace
 
 
-@unittest.skipUnless((REPOSITORY / ".git").exists(), "the plugin folder is not inside its repository")
+@unittest.skipUnless(README.is_file() and "effective-python-marketplace" in README.read_text(encoding="utf-8"),
+                     "the plugin folder is not inside its own repository")
 class MarketplaceEntry(unittest.TestCase):
     def test_the_only_marketplace_file_is_at_the_repository_root(self) -> None:
         inside_plugin = PLUGIN_ROOT / ".github" / "plugin" / "marketplace.json"

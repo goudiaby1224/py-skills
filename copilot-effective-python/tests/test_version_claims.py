@@ -276,9 +276,11 @@ def _bytestring_deprecated() -> bool:
 def _default_text_encoding_is_utf8() -> bool:
     env = {k: v for k, v in os.environ.items() if not k.startswith(("LC_", "LANG", "PYTHON"))}
     env["LC_ALL"] = "en_US.ISO8859-1"
-    code = "import locale, tempfile; locale.setlocale(locale.LC_ALL, ''); print(tempfile.TemporaryFile('w').encoding)"
-    encoding = subprocess.run([sys.executable, "-c", code], env=env, capture_output=True, text=True).stdout.strip()
-    if not encoding:  # no Latin-1 locale on this system, so nothing tells the versions apart
+    code = ("import locale, tempfile; locale.setlocale(locale.LC_ALL, ''); "
+            "print(locale.nl_langinfo(locale.CODESET), tempfile.TemporaryFile('w').encoding)")
+    done = subprocess.run([sys.executable, "-c", code], env=env, capture_output=True, text=True)
+    codeset, _, encoding = done.stdout.strip().partition(" ")
+    if "8859" not in codeset:  # no Latin-1 locale here (musl calls every locale UTF-8): nothing tells versions apart
         return sys.version_info >= (3, 15)
     return encoding.lower().replace("-", "") == "utf8"
 
@@ -523,6 +525,29 @@ class VersionClaimTests(unittest.TestCase):
                                  f"chapter {chapter} item {item}: {claim!r} documented for Python "
                                  f"{since[0]}.{since[1]}+, but Python {running[0]}.{running[1]} "
                                  f"observed {'present' if observed else 'absent'}")
+
+
+class BridgeTests(unittest.TestCase):
+    def test_what_another_thread_may_submit_to_a_loop(self) -> None:
+        """Chapter 9, item 77: coroutines need run_coroutine_threadsafe; call_soon_threadsafe takes plain callbacks."""
+        ran, errors = [], []
+
+        async def work(name: str) -> None:
+            ran.append(name)
+
+        def submit(loop: asyncio.AbstractEventLoop, wrong: typing.Any) -> None:
+            loop.call_soon_threadsafe(wrong)
+            loop.call_soon_threadsafe(ran.append, "callback")
+            asyncio.run_coroutine_threadsafe(work("coroutine"), loop).result(timeout=10)
+
+        async def main() -> None:
+            loop, wrong = asyncio.get_running_loop(), work("coroutine as a callback")
+            loop.set_exception_handler(lambda _, context: errors.append(str(context["exception"])))
+            await loop.run_in_executor(None, submit, loop, wrong)
+            wrong.close()
+
+        asyncio.run(main())
+        self.assertEqual((ran, errors), (["callback", "coroutine"], ["'coroutine' object is not callable"]))
 
 
 if __name__ == "__main__":
