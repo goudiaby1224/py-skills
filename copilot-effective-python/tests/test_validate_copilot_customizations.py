@@ -14,6 +14,7 @@ import json
 import math
 import os
 import re
+import subprocess
 import sys
 import tempfile
 import textwrap
@@ -451,6 +452,35 @@ class SkillTests(ValidatorCase):
         self.assertEqual(len(errors), 1, errors)
         self.assertIn("references/nope.md", errors[0].message)
 
+    def link_findings(self, body: str) -> List[vcc.Finding]:
+        folder = self.root / "a" / "links"
+        for name in ("references/my guide.md", "notes(1).md"):
+            write(folder / name, "x")
+        return self.run_validator(write(folder / "SKILL.md", skill_md("links", body=body)))
+
+    def test_links_that_are_right_or_only_examples(self) -> None:
+        for body in ("[x](references/my%20guide.md#part)", "[x](<references/my guide.md>)", "[x](notes(1).md 'title')",
+                     "[x](mailto:me@example.com)", "[x](references)", "<!-- [x](old.md)\n[x](old.md) -->",
+                     "~~~markdown\n[x](made-up.md)\n~~~", "- ```\n  [x](made-up.md)\n  ```",
+                     "> ```\n> [x](made-up.md)\n> ```", "````\n```\n[x](made-up.md)\n```\n[x](made-up.md)\n````",
+                     "``[x](made-up.md) with ` inside``", "```\n[x](made-up.md)", "<!-- [x](made-up.md)"):
+            with self.subTest(body=body):
+                self.assertEqual(self.link_findings(body + "\n"), [])
+
+    def test_broken_links_between_the_examples(self) -> None:
+        for before in ("", "```\n[x](a.md)\n```\n", "<!-- [x](a.md)\n-->\n", "~~~\n```\n~~~\n", "1. ```\n   x\n   ```\n",
+                       "```x``` `y`\n"):
+            for link in ("[x](nope.md)", "[`code`](nope.md)", "[x](<nope.md>)", "[x](nope.md#part)"):
+                with self.subTest(before=before, link=link):
+                    findings = self.link_findings(before + link + "\n")
+                    self.assertEqual([(f.level, f.line) for f in findings], [("ERROR", 6 + before.count("\n"))])
+                    self.assertIn("'nope.md' does not exist", findings[0].message)
+
+    def test_absolute_links(self) -> None:
+        for target in ("/etc/hosts", "C:\\docs\\a.md", "c:/docs/a.md"):
+            with self.subTest(target=target):
+                self.assertFinding(self.link_findings(f"[x]({target})\n"), "WARNING", "absolute local path")
+
     def test_python_floor_above_running_interpreter_is_not_an_error(self) -> None:
         folder = self.root / "a" / "future"
         write(folder / "SKILL.md", skill_md("future"))
@@ -674,6 +704,18 @@ class AgentTests(ValidatorCase):
             with self.subTest(value=value):
                 errors = [f.message for f in self.agent_findings(number, servers) if f.level != "INFO"]
                 self.assertEqual(len(errors), 0 if value in forms else 2, errors)
+
+    def test_which_names_are_those_of_secrets(self) -> None:
+        for names, expected in ((("API_TOKEN", "accessToken", "OPENAI_API_KEY", "apikey", "SECRET_KEY", "DB_PASSWORD",
+                                  "TOKENS_SECRET"), 1),
+                                (("MAX_TOKENS", "TOKENIZER_LANG", "API_KEY_FILE", "TOKEN_URL", "SECRETS_DIR",
+                                  "PASSWORD_PATH"), 0)):
+            for number, name in enumerate(names):
+                with self.subTest(name=name):
+                    fields = ('mcp-servers:\n  s: {type: local, command: run, args: [], tools: ["*"], '
+                              f'env: {{{name}: "4096"}}}}')
+                    errors = [f.message for f in self.agent_findings(number, fields) if f.level == "ERROR"]
+                    self.assertEqual(len(errors), expected, errors)
 
     def test_handoffs_need_label_agent_and_prompt(self) -> None:
         entry = {"label": "Go", "agent": "reviewer", "prompt": "Review it."}
@@ -1071,6 +1113,12 @@ class RepositoryTests(ValidatorCase):
             with self.assertRaises(SystemExit) as caught:
                 vcc.main(["--python-min", "2.7", str(self.root)])
         self.assertEqual(caught.exception.code, 2)
+
+    def test_characters_that_the_console_lacks(self) -> None:
+        folder = write(self.root / "demo" / "SKILL.md", skill_md("\U0001F680")).parent
+        done = subprocess.run([sys.executable, "-B", str(SCRIPT), str(folder)], capture_output=True, text=True,
+                              env=dict(os.environ, PYTHONIOENCODING="cp1252"))
+        self.assertIn("name '\\U0001f680' must use lowercase letters", done.stdout, done.stderr)
 
     def test_cli_exit_status_and_json(self) -> None:
         folder = self.root / "bad-skill"

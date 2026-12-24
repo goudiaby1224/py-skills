@@ -30,7 +30,7 @@ import warnings
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Set, Tuple
-from urllib.parse import urlsplit
+from urllib.parse import unquote, urlsplit
 
 AP1_SCHEMA = "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json"
 AP_SCHEMA = re.compile(r"https://agent-plugins\.org/schemas/(.*)/plugin\.schema\.json")
@@ -79,10 +79,15 @@ NAMESPACED_TOOL = re.compile(r"^[A-Za-z0-9_.-]+/(?:\*|[A-Za-z0-9_.-]+)$")
 CREDENTIAL_HEADERS = {"authorization", "proxy-authorization", "cookie", "set-cookie",
                       "api-key", "x-api-key", "x-api-token", "x-auth-token",
                       "x-access-token", "access-token"}
+# Names such as API_TOKEN and SECRET_KEY, but not MAX_TOKENS, TOKENIZER_LANG or API_KEY_FILE.
+SECRET_NAME = re.compile(r"(?:token(?!s|iz)|secret|password|api[_-]?key)(?!.*(?:file|path|dir|url)$)", re.I)
 SECRET_REFERENCE = "use a reference instead, for example $COPILOT_MCP_API_KEY for an Agents secret on GitHub"
 AGENT_BODY_LIMIT = 30000
 MAX_ASSET_BYTES = 5 * 1024 * 1024
-LINK = re.compile(r"\[[^\]]*\]\(([^)\s]+)(?:\s+\"[^\"]*\")?\)")
+LINK = re.compile(r"""\[[^\]]*\]\((<[^<>\n]*>|(?:[^()\s]|\([^()\s]*\))+)(?:\s+(?:"[^"]*"|'[^']*'))?\)""")
+# Code blocks, HTML comments and code within a line; an unclosed block or comment runs to the end of the text.
+NO_PROSE = re.compile(r"^[ \t>]*(?:(?:[-*+]|\d+[.)])[ \t]+)*(`{3,}(?=[^`\n]*$)|~{3,}).*?(?:^[ \t>]*\1[`~]*[ \t]*$|\Z)"
+                      r"|<!--.*?(?:-->|\Z)|(`+)(?!`)[^\n]*?(?<!`)\2(?!`)", re.DOTALL | re.MULTILINE)
 
 
 @dataclass
@@ -1121,21 +1126,20 @@ class Validator:
         if line_count > 500:
             self.warning(path, f"body has {line_count} lines; keep SKILL.md under 500 lines and "
                                "move detail into referenced files")
-        in_code = False
-        for offset, line in enumerate(body.split("\n")):
-            if line.lstrip().startswith("```"):
-                in_code = not in_code
-            if in_code:
-                continue
-            for target in LINK.findall(re.sub(r"`[^`]*`", "", line)):
-                if re.match(r"^[a-z][a-z0-9+.-]*:", target, re.IGNORECASE) or target.startswith("#"):
-                    continue
-                target_path = target.split("#", 1)[0]
-                if target_path.startswith("/") or re.match(r"^[A-Za-z]:[\\/]", target_path):
-                    self.warning(path, f"link {target!r} uses an absolute local path", body_line + offset)
-                elif target_path and not (folder / target_path).exists():
-                    self.error(path, f"link target {target_path!r} does not exist relative to "
-                                     f"{self._rel(folder)}", body_line + offset)
+        self._check_links(path, body, body_line, folder)
+
+    def _check_links(self, path: Path, body: str, body_line: int, folder: Path) -> None:
+        """Report links to missing files, but not those that are only shown in code or commented out."""
+        prose = NO_PROSE.sub(lambda left_out: "\n" * left_out.group().count("\n"), body)
+        for link in LINK.finditer(prose):
+            target, line = link.group(1).strip("<>"), body_line + prose.count("\n", 0, link.start())
+            if re.match(r"^[a-z][a-z0-9+.-]+:", target, re.IGNORECASE) or target.startswith("#"):
+                continue  # a web address or a heading; a single letter before the colon is a Windows drive
+            name = target.split("#", 1)[0]
+            if name.startswith("/") or re.match(r"^[A-Za-z]:[\\/]", name):
+                self.warning(path, f"link {target!r} uses an absolute local path", line)
+            elif name and not (folder / name).exists() and not (folder / unquote(name)).exists():
+                self.error(path, f"link target {name!r} does not exist relative to {self._rel(folder)}", line)
 
     def _check_skill_files(self, folder: Path) -> None:
         for file in sorted(folder.rglob("*")):
@@ -1399,8 +1403,7 @@ class Validator:
             if str(header).lower() in CREDENTIAL_HEADERS and "$" not in value:
                 self.error(file, f"{label} header {header!r} carries credentials; {SECRET_REFERENCE}", line)
         for env_key, env_value in env.items():
-            if re.search(r"(token|secret|password|api[_-]?key)", str(env_key), re.IGNORECASE) \
-                    and env_value and "$" not in env_value:
+            if SECRET_NAME.search(str(env_key)) and env_value and "$" not in env_value:
                 self.error(file, f"{label} env {env_key!r} looks like a literal secret; {SECRET_REFERENCE}", line)
 
     # -- plugins ---------------------------------------------------------
@@ -1708,4 +1711,5 @@ def main(argv: Optional[List[str]] = None) -> int:
 
 
 if __name__ == "__main__":
+    sys.stdout.reconfigure(errors="backslashreplace")  # names may have characters that the console lacks
     sys.exit(main())
