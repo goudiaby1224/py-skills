@@ -58,13 +58,15 @@ copilot plugin install effective-python@effective-python-marketplace
 
 To install from a clone instead, add the clone's root folder: `copilot plugin marketplace add /path/to/py-skills`. A local marketplace is loaded live from disk, so edits take effect in the next session. To try the plugin for one session without installing it, run `copilot --plugin-dir ./copilot-effective-python`. Direct path installs still work but are deprecated. See [GitHub's CLI plugin reference](https://docs.github.com/en/copilot/reference/cli-plugin-reference).
 
-Plugin agents are namespaced by plugin. Select the authoring agent as `effective-python:copilot-agent-skill-author`. The bare agent name fails with "No such agent".
+Plugin agents are namespaced by plugin. Start a session with the authoring agent like this. The bare agent name fails with "No such agent".
 
 ```sh
-copilot --agent effective-python:copilot-agent-skill-author -p "Create a release-notes skill with a Python helper for our plugin"
+copilot --agent effective-python:copilot-agent-skill-author
 ```
 
-In an interactive session, use `/agent` to pick it and `/skills` to list the skills.
+Then type your request, for example "Create a release-notes skill with a Python helper for our plugin". Copilot asks before it writes files or runs commands. With `-p "<request>"` it cannot ask, so it refuses them unless you add options such as `--allow-tool write`.
+
+In any session, use `/agent` to pick the agent and `/skills` to list the skills.
 
 ### If you have many other skills
 
@@ -84,10 +86,25 @@ copilot -p "Say hi" --output-format json | grep skill_budget
 
 - **Skills.** Copy any `skills/<name>/` folder into a repository's `.github/skills/` directory, or into `~/.copilot/skills/` for personal use. Keep folder names and the exact `SKILL.md` filename unchanged.
 - **Agent.** Copy `com.github.copilot/agents/copilot-agent-skill-author.agent.md` into `.github/agents/` or `~/.copilot/agents/`. Copy the `authoring-copilot-agents-and-skills` skill folder with it, because the agent loads that skill. Without it, the agent works from its built-in rules and reports that the bundled checks could not run.
-- **Copilot cloud agent on GitHub.com.** It does not load plugins. Commit the agent file to `.github/agents/` and the skill folders to `.github/skills/` on the default branch.
+- **Copilot cloud agent on GitHub.com.** Commit the agent file to `.github/agents/` and the skill folders to `.github/skills/` on the default branch. Or enable the plugin, as described in the next section.
 - **VS Code.** Run **Chat: Install Plugin from Source** and enter the path of this folder. A plugin that you installed with Copilot CLI also appears in VS Code. See [VS Code agent plugins](https://code.visualstudio.com/docs/agent-customization/agent-plugins).
 
 See [GitHub's supported locations](https://docs.github.com/en/copilot/concepts/agents/about-agent-skills).
+
+## Enable the plugin for a whole repository
+
+Commit this as `.github/copilot/settings.json`:
+
+```json
+{
+  "extraKnownMarketplaces": {
+    "effective-python-marketplace": { "source": { "source": "github", "repo": "goudiaby1224/py-skills" } }
+  },
+  "enabledPlugins": { "effective-python@effective-python-marketplace": true }
+}
+```
+
+Copilot CLI then loads the plugin for everyone who works in the repository and trusts its folder. The Copilot cloud agent reads the same file, as [GitHub documents](https://docs.github.com/en/copilot/how-tos/use-copilot-agents/cloud-agent/configuring-agent-settings); this was not tested here.
 
 ## Example requests
 
@@ -103,7 +120,7 @@ Copilot selects relevant skills from their descriptions and the request; naming 
 Run these from the plugin root. The scripts and tests use only the Python standard library; the probe and `measure_copilot_cli.py` also need Copilot CLI, and the test loop uses `uv` to run each interpreter. For a complete syntax check of helper scripts, also run the validator under the oldest supported Python.
 
 ```sh
-# Static checks for agents, skills, plugin.json, and marketplace.json (exit 1 on errors).
+# Static checks for agents, skills, plugin.json, and marketplace.json (exit 1 on errors and, with --strict, on warnings).
 # ".." is the repository root, which holds marketplace.json.
 python3 skills/authoring-copilot-agents-and-skills/scripts/validate_copilot_customizations.py --strict ..
 
@@ -127,7 +144,7 @@ These skills are focused development guides. They do not copy the chapters and d
 - what changed in version 2.1.0: a marketplace that can be added from GitHub, measured statements about Copilot CLI, a stricter validator, and agent runs that changed no skill
 - what changed in version 2.0.1: the bundled scripts' shape, a probe fix, and wording tests that added nothing
 - what changed in version 2.0.0, with the agent runs behind its code-shape guidance
-- the Python 3.9-3.15 review, with every version claim probed on real interpreters
+- the Python 3.9-3.15 review, with almost every version claim probed on real interpreters
 - format validation
 - the Copilot CLI loading and install checks
 - the limits of that evidence

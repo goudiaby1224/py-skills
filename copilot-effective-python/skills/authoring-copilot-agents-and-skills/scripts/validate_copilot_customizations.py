@@ -3,8 +3,8 @@
 
 Standard library only; runs on Python 3.9 and newer. The checks encode the
 Agent Skills specification, the Agent Plugins 1.0 and 1.1 manifest schemas, GitHub's
-custom-agent reference, and behavior observed in Copilot CLI 1.0.95, 1.0.108 and
-1.0.124 (a malformed agent disappears without a message; a malformed skill does not load).
+custom-agent reference, and behavior observed in Copilot CLI 1.0.95 to 1.0.129
+(a malformed agent disappears without a message; a malformed skill does not load).
 
 Usage:
     python3 validate_copilot_customizations.py [--json] [--strict]
@@ -1028,9 +1028,9 @@ class Validator:
         text = self._read(skill)
         if text is None:
             return None
-        return self._parse_frontmatter(skill, text, "Copilot fails to load this skill",
-                                       "missing YAML frontmatter; the file must start with a '---' line, "
-                                       "and Copilot will not load the skill")
+        return self._parse_frontmatter(skill, text, "Copilot fails to load this skill, or loads it without its name "
+                                       "and description", "missing YAML frontmatter; the file must start with a "
+                                       "'---' line, and Copilot will not load the skill")
 
     def _check_skill_name(self, skill: Path, name: Any, raw: str, folder: Path) -> None:
         if not isinstance(name, str) or not name:
@@ -1265,10 +1265,11 @@ class Validator:
         return stem
 
     def _check_agent_identity(self, file: Path, data: Dict[str, Any], raw: str, stem: str) -> None:
-        description = data.get("description")
-        if not isinstance(description, str) or not description.strip():
-            self.error(file, "frontmatter 'description' is required; Copilot skips agents "
-                             "without it", key_line(raw, "description") or 2)
+        description, line = data.get("description"), key_line(raw, "description") or 2
+        if not isinstance(description, str):
+            self.error(file, "frontmatter 'description' is required; Copilot skips agents without it", line)
+        elif not description.strip():
+            self.error(file, "description is empty; say what the agent does and when to select it", line)
         name = data.get("name")
         if isinstance(name, str) and name != stem:
             self.info(file, f"name {name!r} is a display name; the agent ID is {stem!r} "

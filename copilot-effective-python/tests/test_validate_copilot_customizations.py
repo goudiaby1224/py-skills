@@ -402,6 +402,9 @@ class SkillTests(ValidatorCase):
         self.assertFinding(self.run_validator(no_fm), "ERROR", "missing YAML frontmatter")
         lower = write(self.root / "b" / "lower" / "skill.md", skill_md("lower"))
         self.assertFinding(self.run_validator(lower.parent), "ERROR", "rename to SKILL.md")
+        for frontmatter in ("only text", "- a\n- b"):  # a project's skill loads, a plugin's skill does not
+            no_mapping = write(self.root / "c" / "demo" / "SKILL.md", f"---\n{frontmatter}\n---\nBody\n")
+            self.assertFinding(self.run_validator(no_mapping), "ERROR", "or loads it without its name and description")
         write(self.root / "skills" / "group" / "inner" / "SKILL.md", skill_md("inner"))
         write(self.root / "skills" / "group" / "bad" / "SKILL.md", skill_md("wrong-name"))
         findings = self.run_validator(self.root / "skills")
@@ -623,7 +626,15 @@ class AgentTests(ValidatorCase):
         self.assertEqual(self.counts["agents"], 1)
 
     def test_required_description(self) -> None:
-        self.assertFinding(self.agent("name: demo-agent"), "ERROR", "'description' is required")
+        for number, fields in enumerate(("name: x", "description:", "description: 7", "description: [x]")):
+            with self.subTest(fields=fields):
+                findings = self.agent(fields, name=f"case-{number}")
+                self.assertFinding(findings, "ERROR", "'description' is required; Copilot skips agents without it")
+        for number, fields in enumerate(('description: ""', 'description: " "')):  # Copilot CLI loads such an agent
+            with self.subTest(fields=fields):
+                findings = [f for f in self.agent(fields, name=f"empty-{number}") if f"empty-{number}." in f.path]
+                self.assertEqual([f.level for f in findings], ["ERROR"])
+                self.assertIn("description is empty", findings[0].message)
 
     def test_field_rules(self) -> None:
         findings = self.agent("description: x\ninfer: false\ntarget: everywhere\n"

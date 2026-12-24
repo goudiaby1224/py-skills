@@ -70,6 +70,7 @@ IGNORED_FIELDS = (  # fields for VS Code or GitHub.com, and three that GitHub's 
 AGENT_CASES = (  # what the agent file has, its frontmatter, and what the CLI does with it
     ("no frontmatter", None, DROPPED),
     ("no description", "name: x", DROPPED),
+    ("an empty text as its description", 'description: ""', LOADS),
     ("invalid YAML", "description: Use when: X", DROPPED),
     ("a duplicate key", 'description: "a"\ndescription: "b"', DROPPED),
     ("skills as text", 'description: "x"\nskills: shown', DROPPED),
@@ -99,6 +100,8 @@ SKILL_CASES = (  # what the skill has, its folder, its name, its other frontmatt
     ("a grouping folder around it", "group/grouped", "grouped", 'description: "x"', LENIENT),
     ("another skill's folder around it", "plain/inner", "inner", 'description: "x"', DROPPED),
     ("no description", "untold", "untold", "license: MIT", LENIENT),
+    ("an empty text as its description", "hollow", "hollow", 'description: ""', LENIENT),
+    ("a description without a value", "valueless", "valueless", "description:", DROPPED),
     ("a number as license", "numbered", "numbered", 'description: "x"\nlicense: 7', LENIENT),
     ("a number in metadata", "counted", "counted", 'description: "x"\nmetadata: {a: 1}', LENIENT),
     ("a list in allowed-tools", "listed", "listed", 'description: "x"\nallowed-tools: [view]', LENIENT),
@@ -192,14 +195,14 @@ def add_skill(skills: Path, name: str, description: str = "Fixture.") -> None:
     write(skills / name / "SKILL.md", with_frontmatter(f'name: {name}\ndescription: "{description}"', SKILL_BODY))
 
 
-def make_marketplace(folder: Path, place: str = PLACES[2], name: str = "", entry: Optional[Dict[str, str]] = None,
-                     bom: bool = False) -> Path:
+def make_marketplace(folder: Path, place: str = PLACES[2], name: str = "", entry: Optional[Dict[str, Any]] = None,
+                     bom: bool = False, **metadata: str) -> Path:
     """Create a folder with the plugin `tools` and a marketplace file that lists one plugin; return the folder."""
     market = {"name": name or folder.name, "owner": {"name": "x"},
-              "metadata": {"description": "x", "version": "1.0.0"},
-              "plugins": [dict(entry or GOOD_ENTRY, description="x", version="1.0.0")]}
+              "metadata": {"description": "x", "version": "1.0.0", **metadata},
+              "plugins": [{"description": "x", "version": "1.0.0", **(entry or GOOD_ENTRY)}]}
     write(folder / place, json.dumps(market), bom)
-    make_plugin(folder / "tools")
+    make_plugin(folder / metadata.get("pluginRoot", ".") / "tools")
     return folder
 
 
@@ -429,8 +432,8 @@ def program_facts(lab: Lab) -> List[Fact]:
     for kind, schema in (("Agent Plugins", SCHEMA), ("legacy", "https://example.com/plugin.schema.json")):
         for number, places in enumerate(PROGRAM_PLACES):
             plugin = make_plugin(lab.work / f"{kind.split()[0].lower()}-programs-{number}", schema=schema)
-            marks = [plugin / "hook-ran", plugin / "server-ran"]
-            hook, server = (f"echo ran > '{mark}'" for mark in marks)
+            marks = {places[0]: plugin / "hook-ran", places[1]: plugin / "server-ran"}
+            hook, server = (f"echo ran > '{mark}'" for mark in marks.values())
             write(plugin / places[0], json.dumps(
                 {"version": 1, "hooks": {"sessionStart": [{"type": "command", "bash": hook}]}}))
             servers = {"s": {"type": "stdio", "command": "sh", "args": ["-c", server]}}
@@ -438,7 +441,7 @@ def program_facts(lab: Lab) -> List[Fact]:
             run_cli(lab, "--plugin-dir", str(plugin), "-p", "Say one word.")
             expected = "starts" if (number == 0) == (schema == SCHEMA) else "does not start"
             facts += [Fact(f"program in {place} of {kind} plugins", expected, started(mark))
-                      for place, mark in zip(places, marks)]
+                      for place, mark in marks.items()]
     return facts + server_facts(lab) + remote_facts(lab)
 
 
@@ -513,6 +516,48 @@ def probe_facts(lab: Lab) -> List[Fact]:
     return facts
 
 
+def legacy_facts(lab: Lab) -> List[Fact]:
+    """Measure what the fields agents and skills in the plugin.json of a legacy plugin change."""
+    plugin = lab.work / "legacy-fields"
+    write(plugin / "plugin.json", json.dumps({"name": plugin.name, "version": "1.0.0", "description": "x",
+                                              "agents": ["absent", "custom/"], "skills": "custom/"}))
+    for folder, stem in (("custom", "named"), ("agents", "usual")):
+        add_agent(plugin, stem, 'description: "x"', folder)
+    for folder, name in (("custom", "named-skill"), ("skills", "usual-skill")):
+        add_skill(plugin / folder, name)
+    skills = loaded_skills(lab, "--plugin-dir", str(plugin))
+    return [Fact(f"legacy plugin's {kind} in {place}", expected, observed) for kind, place, expected, observed in (
+        ("agent", "a folder that plugin.json names", LOADS, agent_outcome(lab, plugin, "named")),
+        ("agent", "agents/ when plugin.json names another folder", DROPPED, agent_outcome(lab, plugin, "usual")),
+        ("skill", "a folder that plugin.json names", LOADS, LOADS if "named-skill" in skills else DROPPED),
+        ("skill", "skills/ when plugin.json names another folder", DROPPED,
+         LOADS if "usual-skill" in skills else DROPPED))]
+
+
+def settings_facts(lab: Lab) -> List[Fact]:
+    """Measure whether a plugin loads that only a repository's .github/copilot/settings.json enables."""
+    market, project = make_marketplace(lab.work / "enabled-market"), lab.work / "enabling-project"
+    add_agent(market / "tools", "valid", 'description: "x"')
+    write(project / ".git" / "HEAD", "ref: refs/heads/main\n")  # without a Git repository the file does not count
+    for folder in ("objects", "refs"):
+        (project / ".git" / folder).mkdir()
+    write(project / ".github" / "copilot" / "settings.json", json.dumps({
+        "extraKnownMarketplaces": {market.name: {"source": {"source": "directory", "path": str(market)}}},
+        "enabledPlugins": {f"tools@{market.name}": True}}))
+    facts = []
+    for place, trusted, expected in (("folder that is not trusted", [], DROPPED),
+                                     ("trusted folder", [str(project.resolve())], LOADS)):
+        home = lab.work / f"settings-home-{len(trusted)}"
+        write(home / "config.json", json.dumps({"trustedFolders": trusted}))
+        here = lab._replace(env=dict(lab.env, COPILOT_HOME=str(home)), cwd=project)
+        here.requests.clear()
+        run_cli(here, "--agent", "tools:valid", "-p", "Say one word.")
+        loaded = any(agent_body("valid") in probe.system_text(request) for request in here.requests)
+        facts.append(Fact(f"agent of a plugin that a repository's settings.json enables, in a {place}", expected,
+                          LOADS if loaded else DROPPED))
+    return facts
+
+
 def adding(lab: Lab, source: str) -> str:
     """Add a marketplace and say whether the CLI accepted it."""
     return ADDED if run_cli(lab, "plugin", "marketplace", "add", source).returncode == 0 else REJECTED
@@ -550,11 +595,29 @@ def marketplace_facts(lab: Lab) -> List[Fact]:
         "with an underscore in a plugin's name":
             make_marketplace(root / "entry", entry=dict(GOOD_ENTRY, name="my_tools")),
         "with an entry without source": make_marketplace(root / "sourceless", entry={"name": "tools"}),
+        "with a number as an entry's version": make_marketplace(root / "typed", entry=dict(GOOD_ENTRY, version=1)),
+        "without an owner": make_marketplace(root / "ownerless"),
     }
+    market = json.loads((root / "ownerless" / PLACES[2]).read_text(encoding="utf-8"))
+    del market["owner"]
+    write(root / "ownerless" / PLACES[2], json.dumps(market))
     facts += [Fact(f"marketplace file {label}", REJECTED, adding(lab, str(folder)))
               for label, folder in rejected.items()]
-    adding(lab, str(make_marketplace(root / "absent", entry=dict(GOOD_ENTRY, source="./nowhere"))))
-    return facts + [Fact("plugin whose source folder is missing", "does not install", installing(lab, "absent"))]
+    return facts + source_facts(lab, root)
+
+
+def source_facts(lab: Lab, root: Path) -> List[Fact]:
+    """Measure where an entry's source may point."""
+    make_plugin(root / "tools")
+    facts = []
+    nested = {"pluginRoot": "./nested"}
+    for name, label, source, metadata, expected in (
+            ("absent", "whose source folder is missing", "./nowhere", {}, "does not install"),
+            ("outside", "whose source is outside the marketplace", "../tools", {}, "does not install"),
+            ("rooted", "whose source starts at metadata.pluginRoot", "./tools", nested, "installs")):
+        adding(lab, str(make_marketplace(root / name, entry=dict(GOOD_ENTRY, source=source), **metadata)))
+        facts.append(Fact(f"plugin {label}", expected, installing(lab, name)))
+    return facts
 
 
 def skill_list(lab: Lab, *options: str) -> SkillList:
@@ -632,8 +695,8 @@ def measure(copilot: str, work: Path) -> List[Fact]:
     lab.cwd.mkdir(parents=True)
     try:
         return (alias_facts(lab) + schema_facts(lab) + agent_facts(lab) + name_facts(lab) + hook_facts(lab)
-                + program_facts(lab) + probe_facts(lab) + skill_facts(lab) + skill_place_facts(lab)
-                + marketplace_facts(lab) + skill_list_facts(lab))
+                + program_facts(lab) + probe_facts(lab) + legacy_facts(lab) + settings_facts(lab)
+                + skill_facts(lab) + skill_place_facts(lab) + marketplace_facts(lab) + skill_list_facts(lab))
     finally:
         server.shutdown()
         server.server_close()
