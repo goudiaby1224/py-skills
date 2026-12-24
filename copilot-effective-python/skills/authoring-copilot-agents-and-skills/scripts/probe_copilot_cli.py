@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""Show what Copilot CLI loads from a plugin, without network access or model quota.
+"""Show what Copilot CLI loads from a plugin or a project, without using model quota.
 
-Runs the locally installed `copilot` with an isolated COPILOT_HOME, offline mode
-(COPILOT_OFFLINE=true), and a throwaway local OpenAI-compatible endpoint
+Runs the locally installed `copilot` with a throwaway COPILOT_HOME, offline mode
+(COPILOT_OFFLINE=true), and a local stand-in for the model
 (COPILOT_PROVIDER_BASE_URL) that records the request the CLI would send to a
 model. It reports the agents and skills the CLI discovers and, for one agent,
 the tools it receives and whether its instructions reached the system prompt.
@@ -10,15 +10,22 @@ Copilot CLI 1.0.124 no longer prints its full agent list; there the report has
 the agents offered to the model, plus the one named with --agent.
 Your real ~/.copilot configuration and installed plugins are not touched.
 
+This is not a sandbox: Copilot CLI starts the hooks and MCP servers that a plugin
+or the probed agent defines, under your account, and connects to remote servers.
+Where the probe finds such definitions, it names the files and stops. Read them,
+and add --run-programs only if you trust what they start.
+
 Usage:
-    python3 probe_copilot_cli.py PLUGIN_OR_REPO_DIR [--agent NAME] [--json] [--copilot PATH]
+    python3 probe_copilot_cli.py PLUGIN_OR_REPO_DIR [--agent NAME] [--run-programs]
+                                 [--json] [--copilot PATH] [--timeout SECONDS]
 
 A directory with plugin.json is loaded with --plugin-dir (agents are named
 <plugin>:<id>); otherwise the directory is used as the project, so its
 .github/agents and .github/skills are discovered (agents are named <id>).
 
 Standard library only; Python 3.9+. Exit status: 0 when every requested check
-passed, 1 when a check failed, 2 when the CLI or plugin could not be used.
+passed, 1 when a check failed, 2 when the CLI or plugin could not be used or the
+files define programs and --run-programs is missing.
 """
 from __future__ import annotations
 
@@ -39,6 +46,10 @@ from typing import Any, Dict, List, NamedTuple, Optional, Type
 MODEL = "gpt-4.1"
 REPLY = "PROBE-OK"
 PROJECT_DIRS = (".github/agents", ".github/skills", ".agents/skills", ".claude/skills")
+# Files in which a plugin defines hooks or MCP servers. Which of them count depends on the plugin's format.
+PROGRAM_FILES = ("com.github.copilot/hooks/hooks.json", "hooks.json", "hooks/hooks.json",
+                 "mcp.json", ".mcp.json", ".github/mcp.json")
+PROGRAM_FIELDS = re.compile(r"""(^|[{,])\s*["']?(hooks|mcp-servers)["']?\s*:""", re.MULTILINE)  # of an agent
 USAGE = {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2}
 
 
@@ -136,6 +147,44 @@ def plugin_name(plugin: Path) -> str:
     """Return the name in the plugin's plugin.json."""
     data = json.loads((plugin / "plugin.json").read_text(encoding="utf-8"))
     return str(data["name"])
+
+
+def agent_files(target: Target) -> List[Path]:
+    """Return the files that may define agents; for a project also those of its parent folders in the repository."""
+    if not target.repo_mode:
+        return sorted(target.root.rglob("*.md"))
+    folders = [target.root, *target.root.parents]
+    top = next((number for number, folder in enumerate(folders) if (folder / ".git").exists()), 0)
+    return [path for folder in folders[:top + 1] for place in (".github/agents", ".claude/agents")
+            for path in sorted((folder / place).rglob("*.md"))]
+
+
+def _frontmatter(path: Path) -> str:
+    """The text between the first two lines with ---, or nothing."""
+    text = path.read_text(encoding="utf-8-sig", errors="replace")
+    return text[3:].partition("\n---")[0] if text.startswith("---") else ""
+
+
+def _names(path: Path) -> List[str]:
+    """What an agent's file can be called: its ID without subfolders, and its display name."""
+    shown = re.search(r"^name:\s*(.+?)\s*$", _frontmatter(path), re.MULTILINE)
+    return [re.sub(r"(\.agent)?\.md$", "", path.name)] + ([shown.group(1).strip("\"'")] if shown else [])
+
+
+def program_files(target: Target, agent: Optional[str]) -> List[Path]:
+    """Return the files with hooks or MCP servers that Copilot CLI may start when it loads the target and the agent."""
+    found = []
+    if not target.repo_mode:  # those of a project need a trusted folder, and the throwaway home trusts none
+        found = [target.root / place for place in PROGRAM_FILES if (target.root / place).is_file()]
+        manifest = json.loads((target.root / "plugin.json").read_text(encoding="utf-8"))
+        if manifest.get("hooks") or manifest.get("mcpServers"):
+            found.append(target.root / "plugin.json")
+    if agent:
+        files = agent_files(target)
+        wanted = agent.split(":", 1)[-1]
+        chosen = [path for path in files if any(wanted == name or wanted.endswith(f"--{name}") for name in _names(path))]
+        found += [path for path in chosen or files if PROGRAM_FIELDS.search(_frontmatter(path))]
+    return found
 
 
 def agent_body_marker(root: Path, agent: str) -> Optional[str]:
@@ -337,6 +386,15 @@ def _readable_plugin_name(root: Path) -> Optional[str]:
     return None
 
 
+def print_programs(files: List[Path], root: Path) -> None:
+    """Say on stderr which files define programs, and what to do about it."""
+    print("Not probed: Copilot CLI may start hooks or MCP servers that these files define, under your account:",
+          file=sys.stderr)
+    for path in files:
+        print(f"  {path.relative_to(root) if root in path.parents else path}", file=sys.stderr)
+    print("Read them. If you trust what they start, run the probe again with --run-programs.", file=sys.stderr)
+
+
 def print_report(report: Dict[str, Any], target: Target, as_json: bool) -> None:
     """Print the report as JSON, or as lines for people with each failed check last."""
     if as_json:
@@ -362,14 +420,20 @@ def print_report(report: Dict[str, Any], target: Target, as_json: bool) -> None:
 def main(argv: Optional[List[str]] = None) -> int:
     """Probe the directory named on the command line, print the report, and return the exit status."""
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
-    parser.add_argument("plugin", type=Path, help="plugin root containing plugin.json")
+    parser.add_argument("plugin", type=Path, help="folder of the plugin or project")
     parser.add_argument("--agent", help="agent to probe; the plugin prefix is added when omitted")
+    parser.add_argument("--run-programs", action="store_true",
+                        help="probe even if the files define hooks or MCP servers, which Copilot CLI then starts")
     parser.add_argument("--copilot", default="copilot", help="copilot executable (default: copilot)")
     parser.add_argument("--timeout", type=int, default=180, help="seconds per CLI call")
     parser.add_argument("--json", action="store_true", help="print the report as JSON")
     args = parser.parse_args(argv)
     target = find_target(args.plugin, args.copilot)
     if target is None:
+        return 2
+    programs = [] if args.run_programs else program_files(target, args.agent)
+    if programs:
+        print_programs(programs, target.root)
         return 2
     report: Dict[str, Any] = {"plugin": None if target.repo_mode else target.name, "root": str(target.root),
                               "mode": "repository" if target.repo_mode else "plugin", "checks": {}}

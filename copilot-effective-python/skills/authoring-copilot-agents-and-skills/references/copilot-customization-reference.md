@@ -274,14 +274,23 @@ if __name__ == "__main__":
 
 ```sh
 python3 <skill-dir>/scripts/validate_copilot_customizations.py <plugin-or-repo> [--strict] [--json]
-python3 <skill-dir>/scripts/probe_copilot_cli.py <plugin-or-repo> --agent <id> [--json]
+python3 <skill-dir>/scripts/probe_copilot_cli.py <plugin-or-repo> --agent <id> [--run-programs] [--json]
 # From this plugin's root (the tests live there, not in the skill folder):
 for v in 3.9 3.10 3.11 3.12 3.13 3.14 3.15; do uv run --no-project --python $v python -B -m unittest discover -s tests; done
 # After a Copilot CLI upgrade: do the entries marked "observed" still hold? Offline; names each one that changed.
 python3 tests/measure_copilot_cli.py
 ```
 
-Run the validator under the oldest supported Python as well: a newer interpreter misses some syntax that is too new. The validator checks only the syntax of helper scripts, not the library features they use, so run their tests on the oldest version too. The probe sets `COPILOT_HOME` to a temporary directory, `COPILOT_OFFLINE=true`, and `COPILOT_PROVIDER_BASE_URL` to a local recorder, so it does not use or change your Copilot settings or installed plugins (it still uses the CLI's package cache) and makes no network or model calls. It cannot test web tools, organization agents, VS Code, or the cloud agent. Report those as not verified unless you exercised them.
+Run the validator under the oldest supported Python as well: a newer interpreter misses some syntax that is too new. The validator checks only the syntax of helper scripts, not the library features they use, so run their tests on the oldest version too. The probe sets `COPILOT_HOME` to a temporary directory, `COPILOT_OFFLINE=true`, and `COPILOT_PROVIDER_BASE_URL` to a local recorder, so it does not use or change your Copilot settings or installed plugins (it still uses the CLI's package cache) and uses no model quota. It cannot test web tools, organization agents, VS Code, or the cloud agent. Report those as not verified unless you exercised them.
+
+**The probe is not a sandbox.** Copilot CLI starts the hooks and MCP servers that the files define, under your account, and connects to remote MCP servers, with tokens from your environment if the files ask for them (**observed**). What starts depends on the files:
+
+- An Agent Plugins plugin: `com.github.copilot/hooks/hooks.json` and `mcp.json`.
+- A legacy plugin: `hooks.json` or `hooks/hooks.json`, `.mcp.json` or `.github/mcp.json`, and what the fields `hooks` and `mcpServers` in `plugin.json` name.
+- The agent that is named with `--agent`: its `mcp-servers`, and in a plugin its `hooks`.
+- A project: only the `mcp-servers` of that agent, because the throwaway home trusts no folder.
+
+The probe looks for such definitions before it starts the CLI. If it finds any, it names the files and stops with exit status 2. Read them; if you trust what they start, add `--run-programs`.
 
 ## Sources
 

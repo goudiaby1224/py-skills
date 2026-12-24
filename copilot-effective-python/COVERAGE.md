@@ -26,6 +26,6 @@ These two components do not correspond to a book chapter:
 | Component | Path | Purpose |
 |---|---|---|
 | Authoring agent | [com.github.copilot/agents/copilot-agent-skill-author.agent.md](com.github.copilot/agents/copilot-agent-skill-author.agent.md) | Writes, packages, and verifies in-house Copilot agents and skills |
-| Authoring skill | [skills/authoring-copilot-agents-and-skills/SKILL.md](skills/authoring-copilot-agents-and-skills/SKILL.md) | Placement and frontmatter rules, a reference, a validator, and an offline Copilot CLI probe |
+| Authoring skill | [skills/authoring-copilot-agents-and-skills/SKILL.md](skills/authoring-copilot-agents-and-skills/SKILL.md) | Placement and frontmatter rules, a reference, a validator, and a probe that shows what Copilot CLI loads |
 
 Each skill folder is self-contained. The chapter skills contain only `SKILL.md`. The authoring skill also carries a `references/` file and a `scripts/` folder.

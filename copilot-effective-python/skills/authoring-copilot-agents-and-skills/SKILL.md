@@ -14,7 +14,7 @@ Practical guidance for writing in-house GitHub Copilot customizations that load 
 3. Before writing, state two or three acceptance prompts and the behavior each should produce. For process or discipline guidance, observe how Copilot handles one prompt without the new file; write guidance against the failures you saw.
 4. Write the files using the placement and frontmatter rules below.
 5. Run the validator and fix every error: `python3 <skill-dir>/scripts/validate_copilot_customizations.py <path>`. Resolve or justify each warning.
-6. When Copilot CLI is installed, run the offline probe for each agent: `python3 <skill-dir>/scripts/probe_copilot_cli.py <plugin-or-repo-dir> --agent <id>`. It uses an isolated `COPILOT_HOME`, no network, and no model quota.
+6. When Copilot CLI is installed, run the probe for each agent: `python3 <skill-dir>/scripts/probe_copilot_cli.py <plugin-or-repo-dir> --agent <id>`. It uses a throwaway `COPILOT_HOME`, a local stand-in for the model, and no model quota. It is not a sandbox: Copilot CLI starts the hooks and MCP servers that the files define, under the user's account. If the probe finds any, it names the files and stops. Read them, tell the user what they start, and add `--run-programs` only when the user agrees.
 7. Report as described under Completion. Unexercised surfaces are "not verified", never "compatible".
 
 `<skill-dir>` is the directory containing this file; run scripts through `python3`, not by bare path, because packagers can strip executable bits.

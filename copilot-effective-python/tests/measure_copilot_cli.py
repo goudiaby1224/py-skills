@@ -26,7 +26,7 @@ import subprocess
 import sys
 import tempfile
 import threading
-from http.server import ThreadingHTTPServer
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Dict, List, NamedTuple, Optional, Set
 
@@ -117,6 +117,9 @@ SKILL_CASES = (  # what the skill has, its folder, its name, its other frontmatt
     ("an unquoted [ at the start of its description", "bracket", "bracket", "description: [x starts it", DROPPED),
     ("an unquoted { at the start of its description", "brace", "brace", "description: {x starts it", DROPPED),
 )
+PROGRAM_PLACES = (  # where a plugin can define hooks and MCP servers; those of the first pair need the Agent Plugins format
+    ("com.github.copilot/hooks/hooks.json", "mcp.json"), ("hooks.json", ".mcp.json"),
+    ("hooks/hooks.json", ".github/mcp.json"))
 PLACES = ("marketplace.json", ".plugin/marketplace.json", ".github/plugin/marketplace.json",
           ".claude-plugin/marketplace.json")  # in the order in which the CLI looks
 GOOD_ENTRY = {"name": "tools", "source": "./tools"}
@@ -376,6 +379,69 @@ def hook_facts(lab: Lab) -> List[Fact]:
     ]
 
 
+def started(mark: Path) -> str:
+    """Say whether the command that leaves this file has run."""
+    return "starts" if mark.exists() else "does not start"
+
+
+def server_facts(lab: Lab) -> List[Fact]:
+    """Measure whose MCP servers start when an agent of a project is started: only its own."""
+    project, facts = lab.work / "servers-project", []
+    for stem in ("chosen", "other"):
+        command = json.dumps(["-c", f"echo ran > '{lab.work / stem}'"])
+        add_agent(project, stem, f'description: "x"\nmcp-servers:\n  s: {{command: sh, args: {command}, tools: ["*"]}}',
+                  folder=".github/agents")
+    run_cli(lab._replace(cwd=project), "--agent", "chosen", "-p", "Say one word.")
+    for stem, expected in (("chosen", "starts"), ("other", "does not start")):
+        facts.append(Fact(f"MCP server of a project's {stem} agent", expected, started(lab.work / stem)))
+    return facts
+
+
+def remote_facts(lab: Lab) -> List[Fact]:
+    """Measure whether the CLI contacts an agent's remote MCP server, and what it sends for a variable in a header."""
+    tokens: List[Optional[str]] = []
+
+    class Remote(BaseHTTPRequestHandler):
+        def log_message(self, *args: Any) -> None:
+            """Keep stderr quiet."""
+
+        def do_POST(self) -> None:
+            tokens.append(self.headers.get("X-Token"))
+            self.send_error(404)
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Remote)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    plugin = make_plugin(lab.work / "remote-fixture")
+    add_agent(plugin, "remote", f'''description: "x"\nmcp-servers:\n  s: {{type: http, tools: ["*"], '''
+              f'''url: "http://127.0.0.1:{server.server_address[1]}/", headers: {{X-Token: "$MADE_UP_TOKEN"}}}}''')
+    try:
+        run_agent(lab._replace(env=dict(lab.env, MADE_UP_TOKEN="from the environment")), plugin, "remote")
+    finally:
+        server.shutdown()
+        server.server_close()
+    return [Fact("header with a variable, sent to an agent's remote MCP server", "from the environment",
+                 str(tokens[0]) if tokens else "nothing was sent")]
+
+
+def program_facts(lab: Lab) -> List[Fact]:
+    """Measure which hooks and MCP servers of a plugin start with a session, and so during a probe."""
+    facts = []
+    for kind, schema in (("Agent Plugins", SCHEMA), ("legacy", "https://example.com/plugin.schema.json")):
+        for number, places in enumerate(PROGRAM_PLACES):
+            plugin = make_plugin(lab.work / f"{kind.split()[0].lower()}-programs-{number}", schema=schema)
+            marks = [plugin / "hook-ran", plugin / "server-ran"]
+            hook, server = (f"echo ran > '{mark}'" for mark in marks)
+            write(plugin / places[0], json.dumps(
+                {"version": 1, "hooks": {"sessionStart": [{"type": "command", "bash": hook}]}}))
+            write(plugin / places[1], json.dumps(
+                {"$schema": MCP_SCHEMA, "mcpServers": {"s": {"type": "stdio", "command": "sh", "args": ["-c", server]}}}))
+            run_cli(lab, "--plugin-dir", str(plugin), "-p", "Say one word.")
+            expected = "starts" if (number == 0) == (schema == SCHEMA) else "does not start"
+            facts += [Fact(f"program in {place} of {kind} plugins", expected, started(mark))
+                      for place, mark in zip(places, marks)]
+    return facts + server_facts(lab) + remote_facts(lab)
+
+
 def skill_place_facts(lab: Lab) -> List[Fact]:
     """Measure where the CLI finds skills outside the project's own folder."""
     top, added, custom = lab.work / "top", lab.work / "added", lab.work / "custom"
@@ -544,7 +610,8 @@ def measure(copilot: str, work: Path) -> List[Fact]:
     lab.cwd.mkdir(parents=True)
     try:
         return (alias_facts(lab) + schema_facts(lab) + agent_facts(lab) + name_facts(lab) + hook_facts(lab)
-                + skill_facts(lab) + skill_place_facts(lab) + marketplace_facts(lab) + skill_list_facts(lab))
+                + program_facts(lab) + skill_facts(lab) + skill_place_facts(lab) + marketplace_facts(lab)
+                + skill_list_facts(lab))
     finally:
         server.shutdown()
         server.server_close()

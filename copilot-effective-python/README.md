@@ -4,7 +4,7 @@ A GitHub Copilot plugin with three parts:
 
 - **Fourteen chapter skills.** One for each chapter of Brett Slatkin's *Effective Python*, third edition, covering Items 1-125 as original, practical development instructions. They were written from the ebook, and its text is not bundled here.
 - **A custom agent, `copilot-agent-skill-author`.** It writes, packages, and reviews in-house Copilot agents and skills.
-- **The agent's companion skill, `authoring-copilot-agents-and-skills`.** It holds the agent's rules, a reference, a validator, and an offline Copilot CLI probe.
+- **The agent's companion skill, `authoring-copilot-agents-and-skills`.** It holds the agent's rules, a reference, a validator, and a probe that shows what Copilot CLI loads.
 
 Each skill works on its own. The collection is written in English, and it adapts advice to the target project's supported Python versions rather than assuming the newest interpreter.
 
@@ -107,7 +107,8 @@ Run these from the plugin root. The scripts and tests use only the Python standa
 # ".." is the repository root, which holds marketplace.json.
 python3 skills/authoring-copilot-agents-and-skills/scripts/validate_copilot_customizations.py --strict ..
 
-# What Copilot CLI actually loads: offline, isolated COPILOT_HOME, no model quota
+# What Copilot CLI actually loads, without using model quota. The CLI starts the hooks and MCP servers that the
+# files define (this plugin has none), so the probe names such files and stops, unless you add --run-programs
 python3 skills/authoring-copilot-agents-and-skills/scripts/probe_copilot_cli.py . --agent copilot-agent-skill-author
 
 # Validator and probe tests, the scripts' shape, the marketplace entry, and the skills' Python version claims, on every supported interpreter
