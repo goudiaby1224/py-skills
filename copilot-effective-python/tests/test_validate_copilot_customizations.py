@@ -11,6 +11,7 @@ import contextlib
 import importlib.util
 import io
 import json
+import os
 import re
 import sys
 import tempfile
@@ -673,6 +674,78 @@ class PluginTests(ValidatorCase):
                 self.make_plugin({"$schema": schema, "name": "other"})
                 self.assertFinding(self.run_validator(plugin), "WARNING", "unrecognized $schema")
 
+    def make_legacy_plugin(self, place: str = "plugin.json", **fields: Any) -> Path:
+        """Write a plugin with agents a and b, skills s, t and u, and these fields in its plugin.json."""
+        plugin = self.root / "legacy"
+        write(plugin / place, json.dumps(dict({"name": "legacy", "version": "1.0.0", "description": "x"}, **fields)))
+        for agent in ("agents/a", "custom/b"):
+            write(plugin / f"{agent}.agent.md", agent_md("description: x"))
+        for skill in ("skills/s", "custom/t", "skills/group/u"):
+            write(plugin / skill / "SKILL.md", skill_md(skill.split("/")[-1]))
+        return plugin
+
+    def test_places_that_a_legacy_manifest_names(self) -> None:
+        for fields, agents, skills in (  # what Copilot CLI 1.0.95 to 1.0.129 loads
+                ({}, 1, 2), ({"agents": None, "skills": ""}, 1, 2), ({"agents": [], "skills": []}, 0, 0),
+                ({"agents": "agents/a.agent.md"}, 1, 2), ({"agents": ["./custom/b.agent.md", "agents"]}, 2, 2),
+                ({"agents": "custom/"}, 1, 2), ({"skills": ["skills/s"]}, 1, 1), ({"skills": "custom"}, 1, 1),
+                ({"skills": ["skills", "skills/s", "custom/t/"]}, 1, 3), ({"skills": "./"}, 1, 3)):
+            with self.subTest(fields=fields):
+                self.assertNoErrors(self.run_validator(self.make_legacy_plugin(**fields)))
+                self.assertEqual((self.counts["agents"], self.counts["skills"]), (agents, skills))
+
+    def test_places_from_which_nothing_loads(self) -> None:
+        write(self.root / "outside" / "x.agent.md", agent_md("description: x"))
+        for key, values in {"agents": (7, {}, ["agents", 7], "nowhere", ["agents/none.agent.md"], "../outside",
+                                       "plugin.json", str(self.root / "outside")),
+                            "skills": (7, {}, ["skills", 7], "nowhere", ["skills/s/SKILL.md"], "../outside")}.items():
+            for value in values:
+                with self.subTest(key=key, value=value):
+                    findings = self.run_validator(self.make_legacy_plugin(**{key: value}))
+                    self.assertFinding(findings, "ERROR", f"loads no {key} from it and prints no message")
+                    self.assertEqual(self.counts[key], 0)
+
+    def test_a_missing_place_does_not_hide_the_others(self) -> None:
+        findings = self.run_validator(self.make_legacy_plugin(agents=["nowhere", "custom"]))
+        self.assertFinding(findings, "ERROR", "agents names 'nowhere'")
+        self.assertEqual(self.counts["agents"], 1)
+
+    def test_every_place_of_plugin_json(self) -> None:
+        for place in (".plugin/plugin.json", ".github/plugin/plugin.json", ".claude-plugin/plugin.json"):
+            plugin = self.make_legacy_plugin(place)
+            for given in (plugin, plugin / place):
+                with self.subTest(place=place, given=given.name):
+                    self.assertNoErrors(self.run_validator(given))
+                    self.assertEqual((self.counts["plugins"], self.counts["agents"], self.counts["skills"]), (1, 1, 2))
+            (plugin / place).unlink()
+
+    def test_agent_plugins_manifest_belongs_at_the_root(self) -> None:
+        plugin = self.root / "plugin"
+        write(plugin / ".claude-plugin" / "plugin.json", json.dumps({"$schema": AP1, "name": "demo"}))
+        self.assertFinding(self.run_validator(plugin), "ERROR", "must be the plugin.json at the plugin's root")
+
+    def test_which_of_two_manifests_counts(self) -> None:
+        plugin = self.make_legacy_plugin(agents="custom")
+        write(plugin / ".plugin" / "plugin.json", json.dumps({"name": "legacy", "agents": "nowhere"}))
+        self.assertFinding(self.run_validator(plugin), "ERROR", "agents names 'nowhere'")
+        write(plugin / "plugin.json", json.dumps({"$schema": AP1, "name": "demo"}))
+        self.assertEqual([f for f in self.run_validator(plugin) if "nowhere" in f.message], [])
+
+    def test_skill_at_the_root_of_a_plugin(self) -> None:
+        legacy = self.root / "legacy"
+        write(legacy / "plugin.json", json.dumps({"name": "legacy"}))
+        write(legacy / "SKILL.md", skill_md("legacy"))
+        self.assertEqual(self.run_validator(legacy), [])
+        self.assertEqual(self.counts["skills"], 1)
+        findings = self.run_validator(self.make_legacy_plugin())  # now it has a skills folder, too
+        self.assertFinding(findings, "WARNING", "ignores a SKILL.md at the root")
+        self.assertEqual([f for f in findings if "inside another skill" in f.message], [])
+        self.assertEqual(self.counts["skills"], 2)
+        plugin = self.make_plugin()
+        write(plugin / "SKILL.md", skill_md("plugin"))
+        self.assertFinding(self.run_validator(plugin), "WARNING", "no root SKILL.md fallback")
+        self.assertEqual(self.counts["skills"], 0)
+
     def test_agent_plugins_1_1(self) -> None:
         plugin = self.make_plugin({"$schema": AP1_1, "name": "demo", "displayName": "Demo",
                                    "privacyPolicyUrl": "https://example.com/privacy",
@@ -813,6 +886,19 @@ class MarketplaceTests(ValidatorCase):
         self.assertFinding(findings, "ERROR", "does not exist")
         self.assertFinding(findings, "WARNING", "differs from plugin.json name")
 
+    def test_plugin_without_a_manifest_is_checked_all_the_same(self) -> None:
+        write(self.root / "plugin" / "skills" / "demo" / "SKILL.md", skill_md("other"))
+        write(self.root / "plugin" / "agents" / "helper.agent.md", agent_md("name: x"))
+        findings = self.list_plugin()
+        self.assertFinding(findings, "WARNING", "has no plugin.json")
+        self.assertFinding(findings, "ERROR", "must match its directory name")
+        self.assertFinding(findings, "ERROR", "'description' is required")
+
+    def test_plugin_with_its_manifest_in_another_place(self) -> None:
+        write(self.root / "plugin" / ".claude-plugin" / "plugin.json", json.dumps({"name": "other"}))
+        self.assertFinding(self.list_plugin(), "WARNING", "differs from plugin.json name")
+        self.assertEqual(self.counts["plugins"], 1)
+
     def test_every_place_where_the_cli_looks_counts_from_the_root(self) -> None:
         self.make_plugin()
         for place in ("marketplace.json", ".plugin/marketplace.json", ".github/plugin/marketplace.json",
@@ -884,6 +970,46 @@ class RepositoryTests(ValidatorCase):
 
     def test_empty_directory_warns(self) -> None:
         self.assertFinding(self.run_validator(self.root), "WARNING", "no Copilot agents")
+        self.assertFinding(self.run_validator(self.root / "none"), "ERROR", "path does not exist")
+        self.assertFinding(self.run_validator(write(self.root / "x.txt", "x")), "ERROR", "unrecognized file")
+
+    def test_paths_from_the_current_folder(self) -> None:
+        write(self.root / "skills" / "demo" / "SKILL.md", skill_md("demo"))
+        write(self.root / ".github" / "agents" / "helper.agent.md", agent_md("description: x"))
+        self.addCleanup(os.chdir, os.getcwd())
+        for folder, given, kind in (("skills/demo", ".", "skills"), ("skills/demo", "SKILL.md", "skills"),
+                                    ("skills", ".", "skills"), ("skills", "demo/..", "skills"),
+                                    (".github/agents", ".", "agents"), (".github/agents", "helper.agent.md", "agents")):
+            with self.subTest(folder=folder, given=given):
+                os.chdir(self.root / folder)
+                self.assertEqual(self.run_validator(Path(given)), [])
+                self.assertEqual(self.counts[kind], 1)
+
+    def test_linked_skill_keeps_the_name_of_the_link(self) -> None:
+        write(self.root / "shared" / "original" / "SKILL.md", skill_md("demo"))
+        (self.root / "skills").mkdir()
+        try:
+            (self.root / "skills" / "demo").symlink_to(self.root / "shared" / "original", target_is_directory=True)
+        except OSError as exc:  # Windows without developer mode
+            self.skipTest(str(exc))
+        self.assertEqual(self.run_validator(self.root / "skills" / "demo"), [])
+
+    def test_folders_with_agents_and_skills(self) -> None:
+        for folder in (".github", ".claude", ".copilot"):
+            write(self.root / folder / "agents" / f"of-{folder[1:]}.agent.md", agent_md("description: x"))
+        for folder in (".github", ".claude", ".copilot", ".agents"):
+            write(self.root / folder / "skills" / f"of-{folder[1:]}" / "SKILL.md", skill_md(f"of-{folder[1:]}"))
+        for given, agents, skills in ((".", 3, 4), (".github", 1, 1), (".claude", 1, 1), (".copilot", 1, 1),
+                                      (".agents", 0, 1), (".claude/agents", 1, 0)):
+            with self.subTest(given=given):
+                self.assertEqual(self.run_validator(self.root / given), [])
+                self.assertEqual((self.counts["agents"], self.counts["skills"]), (agents, skills))
+
+    def test_plain_md_files_are_usual_in_the_claude_folder(self) -> None:
+        for folder, expected in ((".claude", []), (".github", ["WARNING"])):
+            write(self.root / folder / "agents" / "helper.md", agent_md("description: x"))
+            with self.subTest(folder=folder):
+                self.assertEqual([f.level for f in self.run_validator(self.root / folder)], expected)
 
     def test_this_plugin_is_clean(self) -> None:
         findings = self.run_validator(PLUGIN_ROOT)

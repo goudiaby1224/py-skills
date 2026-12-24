@@ -10,9 +10,10 @@ Usage:
     python3 validate_copilot_customizations.py [--json] [--strict]
         [--python-min 3.9] PATH [PATH ...]
 
-PATH may be a plugin root, a repository root (scans .github/agents,
-.github/skills, .agents/skills, .claude/skills), a skill directory, a skills/
-directory, a SKILL.md, an *.agent.md, a plugin.json, or a marketplace.json.
+PATH may be a plugin root, a repository root or your home directory (scans the
+agents/ and skills/ of .github, .claude, .agents and .copilot), one of these
+folders, a skill directory, a skills/ or agents/ directory, a SKILL.md, an
+*.agent.md, a plugin.json, or a marketplace.json.
 
 Exit status: 0 when no errors were found (warnings allowed unless --strict),
 1 when errors were found, 2 for usage problems.
@@ -64,6 +65,11 @@ CLI_IGNORED_AGENT_KEYS = {"advancedOptions": "VS Code's Local harness", "agents"
 # Where Copilot CLI looks below the folder that a user adds as a marketplace; it reads the first file it finds.
 MARKETPLACE_FILES = ("marketplace.json", ".plugin/marketplace.json", ".github/plugin/marketplace.json",
                      ".claude-plugin/marketplace.json")
+# The same for a plugin's manifest; only a plugin.json at the root with an Agent Plugins $schema comes before them.
+PLUGIN_FILES = (".plugin/plugin.json", "plugin.json", ".github/plugin/plugin.json", ".claude-plugin/plugin.json")
+# Where a project (.github, .claude, .agents) or your home folder (.copilot, .agents) keeps agents and skills.
+AGENT_PLACES = (".github/agents", ".claude/agents", ".copilot/agents")
+SKILL_PLACES = (".github/skills", ".claude/skills", ".agents/skills", ".copilot/skills")
 REASONING_EFFORTS = {"none", "minimal", "low", "medium", "high", "xhigh", "max"}
 TOOL_ALIASES = {"read", "edit", "search", "execute", "agent", "web", "todo"}
 TOOL_COMPAT = {"shell", "bash", "powershell", "notebookread", "view", "multiedit", "write",
@@ -560,8 +566,8 @@ def load_frontmatter(text: str) -> Tuple[Optional[Dict[str, Any]], str, str, int
     raise YamlError("frontmatter starts with '---' but has no closing '---' line", 1)
 
 
-def _marketplace_root(path: Path) -> Path:
-    """The folder that the sources in a marketplace file are relative to."""
+def _described_folder(path: Path) -> Path:
+    """The folder that a plugin.json or marketplace.json is about, and from which the paths in it start."""
     folder = Path(os.path.abspath(path)).parent
     if folder.name == "plugin" and folder.parent.name == ".github":
         return folder.parent.parent
@@ -589,17 +595,27 @@ def _skill_file_name(folder: Path) -> Optional[str]:
     return next((n for n in names if n.lower() == "skill.md"), None)
 
 
-def _in_agent_plugin(folder: Path) -> bool:
-    """True if a skill folder lies in the skills/ folder of a plugin that declares an Agent Plugins $schema."""
-    folder = folder.resolve()
-    root = next((parent for parent in folder.parents if (parent / "plugin.json").is_file()), None)
-    if root is None or folder.relative_to(root).parts[0] != "skills":
-        return False
+def _is_agent_plugin(root: Path) -> bool:
+    """True if a plugin's folder has a plugin.json with an Agent Plugins $schema."""
     try:
         manifest = json.loads((root / "plugin.json").read_text(encoding="utf-8-sig"))
     except (OSError, ValueError):
         return False
     return isinstance(manifest, dict) and bool(AP_SCHEMA.fullmatch(str(manifest.get("$schema"))))
+
+
+def _in_agent_plugin(folder: Path) -> bool:
+    """True if a skill folder lies in the skills/ folder of an Agent Plugins plugin."""
+    folder = folder.resolve()
+    root = next((parent for parent in folder.parents if (parent / "plugin.json").is_file()), None)
+    return root is not None and folder.relative_to(root).parts[0] == "skills" and _is_agent_plugin(root)
+
+
+def _plugin_file(root: Path) -> Optional[Path]:
+    """The manifest that Copilot CLI reads in a plugin's folder, or None."""
+    if _is_agent_plugin(root):
+        return root / "plugin.json"
+    return next((root / place for place in PLUGIN_FILES if (root / place).is_file()), None)
 
 
 def _nested_skill_dirs(folder: Path, depth: int = 0) -> List[Path]:
@@ -858,45 +874,48 @@ class Validator:
     # -- dispatch --------------------------------------------------------
     def validate_path(self, path: Path) -> None:
         """Check path as what it is: a customization file, a plugin, a repository, or a skills or agents folder."""
-        if not path.exists():
-            self.error(path, "path does not exist")
-            return
+        path = Path(os.path.abspath(path))  # "." has no name to compare; resolve() would leave a link's own name
         if path.is_file():
-            name = path.name
-            if name == "SKILL.md" or name.lower() == "skill.md":
-                self.validate_skill_dir(path.parent)
-            elif name.endswith(".agent.md"):
-                self.validate_agent(path)
-            elif name == "plugin.json":
-                self.validate_plugin(path.parent)
-            elif name == "marketplace.json":
-                self.validate_marketplace(path)
-            else:
-                self.error(path, "unrecognized file; expected SKILL.md, *.agent.md, "
-                                 "plugin.json, or marketplace.json")
-            return
-        before = len(self.findings), dict(self.counts)
-        if (path / "plugin.json").is_file():
+            self._validate_file(path)
+        elif path.is_dir():
+            before = len(self.findings), dict(self.counts)
+            self._validate_folder(path)
+            if (len(self.findings), self.counts) == before:
+                self.warning(path, "no Copilot agents, skills, plugin, or marketplace found here")
+        else:
+            self.error(path, "path does not exist")
+
+    def _validate_file(self, path: Path) -> None:
+        if path.name.lower() == "skill.md":
+            self.validate_skill_dir(path.parent)
+        elif path.name.endswith(".agent.md"):
+            self.validate_agent(path)
+        elif path.name == "plugin.json":
+            self.validate_plugin(_described_folder(path))
+        elif path.name == "marketplace.json":
+            self.validate_marketplace(path)
+        else:
+            self.error(path, "unrecognized file; expected SKILL.md, *.agent.md, "
+                             "plugin.json, or marketplace.json")
+
+    def _validate_folder(self, path: Path) -> None:
+        if _plugin_file(path):
             self.validate_plugin(path)
+        elif _skill_file_name(path):
+            self.validate_skill_dir(path)
+        elif path.name == "skills":
+            self.validate_skills_dir(path)
+        elif path.name == "agents":
+            in_plugin = path.parent.name == "com.github.copilot" or _plugin_file(path.parent) is not None
+            self.validate_agents_dir(path, plugin_folders=[path] if in_plugin else None)
         market = next((path / place for place in MARKETPLACE_FILES if (path / place).is_file()), None)
         if market:
             self.validate_marketplace(market)
-        if _skill_file_name(path):
-            self.validate_skill_dir(path)
-        for agents in (path / ".github" / "agents",):
-            if agents.is_dir():
-                self.validate_agents_dir(agents)
-        for skills in (path / ".github" / "skills", path / ".agents" / "skills",
-                       path / ".claude" / "skills"):
-            if skills.is_dir():
-                self.validate_skills_dir(skills)
-        if path.name == "skills" and not (path / "SKILL.md").exists():
-            self.validate_skills_dir(path)
-        if path.name == "agents":
-            in_plugin = path.parent.name == "com.github.copilot" or (path.parent / "plugin.json").is_file()
-            self.validate_agents_dir(path, plugin_folders=[path] if in_plugin else None)
-        if (len(self.findings), self.counts) == before:
-            self.warning(path, "no Copilot agents, skills, plugin, or marketplace found here")
+        for places, check in ((AGENT_PLACES, self.validate_agents_dir), (SKILL_PLACES, self.validate_skills_dir)):
+            for place in places:  # path is the folder that holds .github, or .github itself
+                folder = path / place if path.name != place.split("/")[0] else path.parent / place
+                if folder.is_dir():
+                    check(folder)
 
     # -- skills ----------------------------------------------------------
     def validate_skills_dir(self, skills: Path) -> None:
@@ -1157,7 +1176,7 @@ class Validator:
                     self.error(file, "Copilot CLI does not load agents from subfolders of a plugin's agents "
                                      f"folder and prints no message; move the file to {agents.name}/")
                 continue
-            if not file.name.endswith(".agent.md"):
+            if not file.name.endswith(".agent.md") and agents.parent.name != ".claude":
                 self.warning(file, "agent files should end in .agent.md; other surfaces "
                                    "may not load plain .md files from this directory")
             agent_id = self.validate_agent(file, agents)
@@ -1354,7 +1373,7 @@ class Validator:
     # -- plugins ---------------------------------------------------------
     def validate_plugin(self, root: Path) -> None:
         """Check a plugin's plugin.json and the skills and agents it loads."""
-        manifest = root / "plugin.json"
+        manifest = _plugin_file(root) or root / "plugin.json"
         if not self._once(manifest):
             return
         self.counts["plugins"] += 1
@@ -1366,15 +1385,25 @@ class Validator:
         self._manifests[manifest.resolve()] = data
         agent_plugins = AP_SCHEMA.fullmatch(str(data.get("$schema")))
         if agent_plugins:
-            skills_dirs, agents_dirs = self._ap_layout(root, manifest, data, version=agent_plugins.group(1))
+            if manifest.parent != root:
+                self.error(manifest, "an Agent Plugins manifest must be the plugin.json at the plugin's root; Copilot "
+                                     "CLI 1.0.129 rejects this plugin")
+            self._check_components(*self._ap_layout(root, manifest, data, version=agent_plugins.group(1)))
         else:
-            skills_dirs, agents_dirs = self._legacy_layout(root, manifest, data)
-        for skills in skills_dirs:
-            if skills.is_dir():
-                self.validate_skills_dir(skills)
-        for agents in agents_dirs:
-            if agents.is_dir():
-                self.validate_agents_dir(agents, plugin_folders=agents_dirs)
+            self._check_components(*self._legacy_layout(root, manifest, data))
+
+    def _check_components(self, skills: List[Path], agents: List[Path]) -> None:
+        """Check the skills and agents that a plugin loads from these folders and files, if they exist."""
+        for place in skills:
+            if place.is_dir() and _skill_file_name(place):
+                self.validate_skill_dir(place)
+            elif place.is_dir():
+                self.validate_skills_dir(place)
+        for place in agents:
+            if place.is_dir():
+                self.validate_agents_dir(place, plugin_folders=agents)
+            elif place.is_file():
+                self.validate_agent(place)
 
     def _ap_layout(self, root: Path, manifest: Path, data: Dict[str, Any],
                    version: str) -> Tuple[List[Path], List[Path]]:
@@ -1404,7 +1433,7 @@ class Validator:
         return [root / "skills"], [root / "com.github.copilot" / "agents"]
 
     def _legacy_layout(self, root: Path, manifest: Path, data: Dict[str, Any]) -> Tuple[List[Path], List[Path]]:
-        """Check a legacy plugin's manifest and layout; return its skills and agents folders."""
+        """Check a legacy plugin's manifest and layout; return the places of its skills and agents."""
         schema = data.get("$schema")
         if schema is not None:
             self.warning(manifest, f"unrecognized $schema {schema!r}; Copilot treated such "
@@ -1415,12 +1444,36 @@ class Validator:
             self.warning(namespaced, "legacy manifests load agents from agents/ (or the "
                                      "'agents' field), not com.github.copilot/agents/; add the "
                                      "Agent Plugins 1.0 $schema or move these files")
-        return (self._legacy_dirs(root, data.get("skills", "skills/")),
-                self._legacy_dirs(root, data.get("agents", "agents/")))
+        skills = self._named_places(root, manifest, data, "skills")
+        if _skill_file_name(root) and (root / "skills").is_dir():
+            self.warning(root / "SKILL.md", "Copilot CLI ignores a SKILL.md at the root of a plugin that has a "
+                                            "skills folder; move it to skills/<name>/")
+        elif _skill_file_name(root):
+            skills.append(root)
+        return skills, self._named_places(root, manifest, data, "agents")
 
-    def _legacy_dirs(self, root: Path, value: Any) -> List[Path]:
-        values = value if isinstance(value, list) else [value]
-        return [root / str(v) for v in values if isinstance(v, str)]
+    def _named_places(self, root: Path, manifest: Path, data: Dict[str, Any], key: str) -> List[Path]:
+        """Return the folders and files from which a legacy plugin loads its skills or agents.
+
+        The manifest names them in the field key; without a value, it is the folder of that name. Report what
+        Copilot CLI passes over: one item that is no text disables the whole field.
+        """
+        nothing = f"Copilot CLI loads no {key} from it and prints no message"
+        if data.get(key) in (None, ""):
+            return [root / key]
+        if not _is_text_or_texts(data[key]):
+            self.error(manifest, f"{key} must be a string or a list of strings; {nothing}")
+            return []
+        places = []
+        for item in [data[key]] if _is_text(data[key]) else data[key]:
+            place = Path(os.path.normpath(root / item))
+            usable = place.is_dir() or key == "agents" and place.is_file() and place.suffix == ".md"
+            if usable and root in (place, *place.parents):
+                places.append(place)
+            else:
+                kind = "folder or .md file" if key == "agents" else "folder"
+                self.error(manifest, f"{key} names {item!r}, which is no {kind} in the plugin; {nothing}")
+        return places
 
     def _check_ap_manifest(self, manifest: Path, data: Dict[str, Any], version: str) -> None:
         if version != "1.0.0":
@@ -1506,7 +1559,7 @@ class Validator:
         if not self._once(path):
             return
         self.counts["marketplaces"] += 1
-        root = _marketplace_root(path)
+        root = _described_folder(path)
         repository = _repository_root(root.resolve())
         if repository and not any((repository / place).is_file() for place in MARKETPLACE_FILES):
             self.warning(path, "this marketplace file is not at the root of its repository, where `copilot plugin "
@@ -1558,9 +1611,11 @@ class Validator:
         if not folder.is_dir():
             self.error(path, f"{label}.source {source!r} does not exist relative to {self._rel(root / plugin_root)}")
             return
-        manifest = folder / "plugin.json"
-        if not manifest.is_file():
-            self.warning(path, f"{label}.source {source!r} has no root plugin.json")
+        manifest = _plugin_file(folder)
+        if manifest is None:
+            self.warning(path, f"{label}.source {source!r} has no plugin.json; Copilot CLI installs the plugin all the "
+                               "same, but --plugin-dir and the probe refuse the folder")
+            self._check_components([folder / "skills"], [folder / "agents"])
             return
         self.validate_plugin(folder)
         plugin = self._manifests.get(manifest.resolve())  # missing when plugin.json is not a JSON object
