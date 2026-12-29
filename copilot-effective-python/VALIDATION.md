@@ -12,7 +12,7 @@ Copilot CLI looks for the marketplace file only at the root of what a user adds.
 
 ### Statements about Copilot CLI are measured
 
-Several statements in the authoring skill, its reference, and the agent came from Copilot CLI 1.0.86 and 1.0.89 and were no longer true. They are corrected and name the version where it matters. `tests/measure_copilot_cli.py` checks 116 statements on a real CLI: offline, in an isolated home, with a stub in place of the model. On 2026-12-23:
+Several statements in the authoring skill, its reference, and the agent came from Copilot CLI 1.0.86 and 1.0.89 and were no longer true. They are corrected and name the version where it matters. `tests/measure_copilot_cli.py` checks such statements on a real CLI: offline, in an isolated home, with a stub in place of the model. On 2026-12-23 there were 116:
 
 | Copilot CLI | Statements with another result | What they concern |
 |---|---|---|
@@ -39,7 +39,7 @@ Four kinds of false alarms are gone: about version 1.1.0 of the Agent Plugins fo
 
 - **Item 65 in `metaclasses-and-attributes`:** on Python 3.14 and newer, `inspect.get_annotations(cls)` raises `NameError` while an unquoted field type is not defined yet. The item now names the `format` argument that prevents this.
 - **Authoring skill, reference, and agent:** they now cover the agent field `skills`, the limit for the list of skill descriptions, clashes of names, the places where agents and skills are found, and the fields that only VS Code or the cloud agent reads. The agent now also tries the acceptance prompts that it writes in step 2, as the skill already asked.
-- **Version claims:** `tests/test_version_claims.py` covers 119 claims, 29 more than before.
+- **Version claims:** `tests/test_version_claims.py` covers 121 claims, 31 more than before.
 
 ### Agent runs on 2026-12-23: no skill and no name changed
 
@@ -50,6 +50,25 @@ The rules for a pass were fixed before 73 runs of Claude Sonnet 5.5. One more ru
 | Do agents recognize the right skill? 30 requests and 6 that need none, 27 runs | Median of 30: 28 with descriptions, 27 by name alone, 27 by name with a `python-` prefix | Names stay |
 | Do seven chapter skills with little or no earlier evidence help with code? 8 tasks, 40 runs | Sonnet avoided nearly all planned mistakes without the skills too, so the runs show neither help nor harm. On the largest task the skills cost 47% more tokens | Skills stay |
 | Does a new description of `strings-and-slicing` catch requests that today's misses? 6 runs | No difference: both caught two new requests in 3 of 3 runs. Today's also caught the request that it had missed in three earlier runs | Description stays |
+
+### Check of 2026-12-28: scripts that belong to a skill
+
+All 15 skills and the agent were read again and compared with the documentation of that day. The newest Copilot CLI was still 1.0.129; the checks ran on 1.0.124. Corrected:
+
+- **Path of a skill's script:** the template in the reference ran `python3 scripts/...` from the repository root. That fails, because commands run in the user's working directory and not in the skill's folder. The template and the agent now write `<skill-dir>/scripts/...`. `tests/measure_copilot_cli.py` measures this too; it now has 156 statements, and none differs on 1.0.124. The new ones were not measured on other versions.
+- **Validator:** it warns when `SKILL.md` names a script that the skill lacks, and when no file of a skill names one of its scripts. Of 588 public skills, 63 with scripts, one got such a warning, and rightly. A plain `.md` agent file gets a note instead of a warning, because GitHub and VS Code document it and the CLI loads it.
+- **Probe:** it accepts a `plugin.json` with a byte-order mark, as the CLI does. Another CLI named with `--copilot` gets a temporary cache folder; before, its version could become the one that the user's `copilot` command starts.
+
+New guidance was tested and not added. It said when to bundle a script, which chapter skills to load for it, how to tie it to its skill, and what an agent needs that uses it. The rules were fixed before 12 runs of Claude Sonnet, which wrote a skill with a script (6 runs) or an agent with such a skill (6 runs):
+
+| Measure | Without the guidance | With it | Needed |
+|---|---|---|---|
+| Opened one to three fitting chapter skills | 5 of 6 | 6 of 6 | 5, and 3 more than without |
+| `SKILL.md` gives the command, input, output, every exit status, and the next step for each | 2 of 6 | 4 of 6 | 5, and 3 more than without |
+| The agent names the skill, has a fallback, and gets only the tools it needs | 3 of 3 | 3 of 3 | 3, against at most 1 |
+| A script does the step that needs one | 3 of 3 | 3 of 3 | 3, against at most 1 |
+
+All 12 results pass their hidden checks on Python 3.9 and 3.15.2, the validator, and the probe, and none mentions this plugin or its chapter skills. The second measure is inconclusive, not a proof that the guidance is useless. Claude scored it by reading, without seeing which result had the guidance. The runs were told to read every skill that fits the task, so they do not show how often Copilot's models would open the chapter skills.
 
 ## Changes in version 2.0.1
 
@@ -239,7 +258,7 @@ Examples of what changed:
 - **No real model sessions.** The probe uses a stub model, so it proves loading, tool resolution, and prompt assembly, not that a real model selects a skill or follows its guidance. Copilot quota was unavailable during this work. All agent runs used Claude Sonnet, not Copilot. The second round for version 2.0.0 used the new skill names: in 49 of 51 runs the agent picked at least one skill that fits the task, and in 2 it read none. Whether Copilot's models choose as well is untested; the descriptions, which Copilot matches against the request, did not change.
 - **Web tools untested.** Offline mode disables web tools, so the `web` alias was not observed.
 - **One platform.** Python probes ran only on macOS arm64. Linux- and Windows-specific claims, such as the `multiprocessing` start method, rest on CPython source and documentation.
-- **Python 3.15.** The compatibility review used 3.15.0rc2. The 119 claims in `tests/test_version_claims.py` also pass on 3.15.2; the review's other 3.15 results were not repeated on the final release.
+- **Python 3.15.** The compatibility review used 3.15.0rc2. The 121 claims in `tests/test_version_claims.py` also pass on 3.15.2; the review's other 3.15 results were not repeated on the final release.
 - **CPython only.** The claims were checked on CPython only, not other implementations.
 - **YAML subset.** The validator parses the subset of YAML used in frontmatter, including tags and block-scalar indentation indicators. It reports anchors, aliases, and nested inline sequences as unchecked warnings rather than guessing.
 - **Copilot changes quickly.** Two CLI releases shipped during this work. After upgrading, run `tests/measure_copilot_cli.py`, the probe, and the tests.

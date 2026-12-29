@@ -19,6 +19,7 @@ Companion to `../SKILL.md`. Entries marked **observed** were measured with Copil
 - **Skills with the same name.** A project or personal skill hides a plugin's skill, without a message (**observed**). When two plugins have a skill `search`, the CLI lists both, as `<plugin>:search` (**observed**).
 - **More places for skills.** The CLI also reads `.github/skills/` in parent folders up to the root of the repository, in folders added with `--add-dir`, and the folders named in `COPILOT_SKILLS_DIRS` (**observed**). From 1.0.129, it reads `.copilot/skills/` in a trusted project (changelog).
 - **Cloud agent.** It reads the repository's files on the default branch, and loads the plugins that the repository enables (see "Install and invoke").
+- **Where a skill's files are.** When a skill loads, also through the agent field `skills`, the CLI gives the model the absolute path of the skill's folder and of the files in it, but commands still run in the user's working directory (**observed** 1.0.124). GitHub's page tells authors to refer to a script "from this skill's base directory", and VS Code reads paths as relative to `SKILL.md`. So a command in `SKILL.md` needs the skill's folder in front of `scripts/`.
 - **Depth of skills.** Skills belong one level below a skills folder (`skills/<name>/SKILL.md`), as the Agent Plugins specification requires. Copilot CLI 1.0.88+ also loads skills inside grouping folders such as `skills/group/<name>/SKILL.md`, but 1.0.129 no longer does so for an Agent Plugins plugin, and prints no message (**observed**). The CLI stops at the first `SKILL.md`, so a `SKILL.md` inside another skill's folder is ignored. Other surfaces may not find nested skills.
 
 ## Agent frontmatter (`*.agent.md`)
@@ -153,7 +154,7 @@ Copilot CLI writes a list of skills into every prompt: project skills first, the
 
 | Surface | Install | Invoke |
 |---|---|---|
-| Copilot CLI | `copilot plugin marketplace add /absolute/path` (or `./name` from 1.0.110; `owner/repo` is read as a GitHub repository), then `copilot plugin install <plugin>@<marketplace>`; or `copilot --plugin-dir <dir>` for one session | `/agent` or `copilot --agent <plugin>:<id> -p "..."`; skills through `/skills` or by name in a prompt |
+| Copilot CLI | `copilot plugin marketplace add /absolute/path` (or `./name` from 1.0.110; `owner/repo` is read as a GitHub repository, and `owner/repo#ref` as its branch or tag), then `copilot plugin install <plugin>@<marketplace>`; or `copilot --plugin-dir <dir>` for one session | `/agent` or `copilot --agent <plugin>:<id> -p "..."`; skills through `/skills` or by name in a prompt |
 | VS Code | Run **Chat: Install Plugin from Source** and enter a Git address or a local folder; or add the repository to `chat.plugins.marketplaces` (experimental) and install the plugin on the **Plugins** page of **Chat: Open Customizations**. Plugins that the CLI installed appear there too. `chat.pluginLocations` (experimental) registers a folder without installing it | Agent picker in Chat; a plugin's skill as `/<plugin>:<skill>`, any other as `/<skill>`, or chosen automatically |
 | Cloud agent | Enable the plugin in the repository's `.github/copilot/settings.json` (below), or commit copies to `.github/agents/` and `.github/skills/` on the default branch | Agent picker when starting a task or assigning an issue |
 
@@ -201,7 +202,7 @@ description: "Use when asked to draft release notes, a changelog section, or a s
 # Release notes writer
 
 ## Workflow
-1. Run `python3 scripts/collect_changes.py --to HEAD` from the repository root (`scripts/` is relative to this skill's directory).
+1. From the repository root, run `python3 <skill-dir>/scripts/collect_changes.py --to HEAD`. `<skill-dir>` is the folder that contains this file.
 2. ...
 
 ## Completion
@@ -292,7 +293,7 @@ for v in 3.9 3.10 3.11 3.12 3.13 3.14 3.15; do uv run --no-project --python $v p
 python3 tests/measure_copilot_cli.py
 ```
 
-Run the validator under the oldest supported Python as well: a newer interpreter misses some syntax that is too new. The validator checks only the syntax of helper scripts, not the library features they use, so run their tests on the oldest version too. The probe sets `COPILOT_HOME` to a temporary directory, `COPILOT_OFFLINE=true`, and `COPILOT_PROVIDER_BASE_URL` to a local recorder, so it does not use or change your Copilot settings or installed plugins (it still uses the CLI's package cache) and uses no model quota. It cannot test web tools, organization agents, VS Code, or the cloud agent. Report those as not verified unless you exercised them.
+Run the validator under the oldest supported Python as well: a newer interpreter misses some syntax that is too new. The validator checks only the syntax of helper scripts, not the library features they use, so run their tests on the oldest version too. It also warns when `SKILL.md` names a script that is not in the skill's folder, and when no file of the skill names a script. The probe sets `COPILOT_HOME` to a temporary directory, `COPILOT_OFFLINE=true`, and `COPILOT_PROVIDER_BASE_URL` to a local recorder, so it does not use or change your Copilot settings or installed plugins (it still uses the CLI's package cache, except for another CLI named with `--copilot`, which gets a temporary one) and uses no model quota. It cannot test web tools, organization agents, VS Code, or the cloud agent. Report those as not verified unless you exercised them.
 
 **The probe is not a sandbox.** Copilot CLI starts the hooks and MCP servers that the files define, under your account, and connects to remote MCP servers, with tokens from your environment if the files ask for them (**observed**). What starts depends on the files:
 

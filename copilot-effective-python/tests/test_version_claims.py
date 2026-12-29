@@ -285,6 +285,25 @@ def _default_text_encoding_is_utf8() -> bool:
     return encoding.lower().replace("-", "") == "utf8"
 
 
+def _wait_for_keeps_a_late_cancellation() -> bool:
+    async def main() -> bool:
+        inner = asyncio.get_running_loop().create_future()
+        outer = asyncio.ensure_future(asyncio.wait_for(inner, 5))
+        await asyncio.sleep(0)
+        inner.set_result(None)
+        outer.cancel()
+        return (await asyncio.gather(outer, return_exceptions=True))[0] is not None
+
+    return asyncio.run(main())
+
+
+def _linux_starts_workers_with_forkserver() -> bool:
+    if sys.platform != "linux":  # other systems have their own defaults, so nothing tells the versions apart
+        return sys.version_info >= (3, 14)
+    code = "import multiprocessing; print(multiprocessing.get_start_method())"
+    return subprocess.run([sys.executable, "-c", code], capture_output=True, text=True).stdout.strip() == "forkserver"
+
+
 def _lazy_modules_defers_imports() -> bool:
     source = "__lazy_modules__ = ['fractions']\nimport fractions, sys\nsys.exit('fractions' in sys.modules)\n"
     with tempfile.TemporaryDirectory() as folder:
@@ -454,6 +473,9 @@ CLAIMS: List[Tuple[str, str, str, Tuple[int, int], Callable[[], bool]]] = [
     ("09", "77", "get_event_loop() without a loop raises", (3, 14), lambda: not _runs("import asyncio; asyncio.get_event_loop()")),
     ("09", "78", "asyncio.timeout", (3, 11), lambda: hasattr(asyncio, "timeout")),
     ("09", "78", "timeout errors aliased to TimeoutError", (3, 11), _timeout_errors_aliased),
+    ("09", "78", "wait_for keeps a cancellation that comes as the inner operation completes", (3, 12),
+     _wait_for_keeps_a_late_cancellation),
+    ("09", "79", "forkserver as the default start method on Linux", (3, 14), _linux_starts_workers_with_forkserver),
     ("10", "82", "async nullcontext", (3, 10), lambda: hasattr(contextlib.nullcontext, "__aenter__")),
     ("10", "85", "ExceptionGroup", (3, 11), lambda: hasattr(builtins, "ExceptionGroup")),
     ("10", "87", "single-argument format_exception", (3, 10), _single_arg_format_exception),

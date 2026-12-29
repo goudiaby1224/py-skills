@@ -84,6 +84,10 @@ SECRET_NAME = re.compile(r"(?:token(?!s|iz)|secret|password|api[_-]?key)(?!.*(?:
 SECRET_REFERENCE = "use a reference instead, for example $COPILOT_MCP_API_KEY for an Agents secret on GitHub"
 AGENT_BODY_LIMIT = 30000
 MAX_ASSET_BYTES = 5 * 1024 * 1024
+SCRIPT_SUFFIXES = {".py", ".sh", ".ps1", ".js", ".mjs", ".ts", ".rb"}
+# A script of the skill itself: scripts/x.py, also after ./ or a placeholder such as <skill-dir>/ or ${SKILL_DIR}/.
+SCRIPT_PATH = re.compile(r"(?<![\w./>}~*-])(?:\./|[<{$]+[\w -]*(?:skill|base)[\w -]*[>}]?/)?"
+                         r"(scripts/[\w./-]+\.(?:py|sh|ps1|js|mjs|ts|rb))\b", re.IGNORECASE)
 LINK = re.compile(r"""\[[^\]]*\]\((<[^<>\n]*>|(?:[^()\s]|\([^()\s]*\))+)(?:\s+(?:"[^"]*"|'[^']*'))?\)""")
 # Code blocks, HTML comments and code within a line; an unclosed block or comment runs to the end of the text.
 NO_PROSE = re.compile(r"^[ \t>]*(?:(?:[-*+]|\d+[.)])[ \t]+)*(`{3,}(?=[^`\n]*$)|~{3,}).*?(?:^[ \t>]*\1[`~]*[ \t]*$|\Z)"
@@ -1007,6 +1011,7 @@ class Validator:
         self._check_skill_fields(skill, data, raw)
         self._check_body(skill, body, body_line, folder)
         self._check_skill_files(folder)
+        self._check_script_names(skill, body, body_line, folder)
         for inner in _nested_skill_dirs(folder):
             if inner.relative_to(folder).parts[0] not in ("assets", "references", "scripts"):
                 self.warning(inner, "this skill is inside another skill's folder, so Copilot CLI does not load "
@@ -1144,6 +1149,26 @@ class Validator:
             if file.suffix == ".py":
                 self._check_python(file)
 
+    def _check_script_names(self, skill: Path, body: str, body_line: int, folder: Path) -> None:
+        """Report scripts that SKILL.md names but the skill lacks, and scripts that no file of the skill names."""
+        if not (folder / "scripts").is_dir():
+            return  # a path such as scripts/build.py then mostly means a script of the user's project
+        shown = re.sub(r"<!--.*?(?:-->|\Z)", lambda left_out: "\n" * left_out.group().count("\n"), body, flags=re.DOTALL)
+        first = {found.group(1): found.start() for found in reversed(list(SCRIPT_PATH.finditer(shown)))}
+        for name, start in sorted(first.items(), key=lambda item: item[1]):
+            if not (folder / name).exists():
+                self.warning(skill, f"SKILL.md names {name}, which is not in the skill's folder",
+                             body_line + shown.count("\n", 0, start))
+        texts = {file: file.read_text(encoding="utf-8", errors="replace") for file in sorted(folder.rglob("*"))
+                 if file.suffix in SCRIPT_SUFFIXES | {".md"} and file.is_file() and "__pycache__" not in file.parts}
+        for script in texts:
+            if folder / "scripts" not in script.parents or re.match(r"__|test_", script.name):
+                continue
+            named = re.compile(rf"\b{re.escape(script.stem)}\b")  # also as a module: import x, python -m scripts.x
+            if not any(named.search(text) for file, text in texts.items() if file != script):
+                self.warning(script, "no file of the skill names this script, so agents will not run it; name it in "
+                                     "SKILL.md, or remove it")
+
     def _check_python(self, file: Path) -> None:
         source = self._read(file, bom="ignore")
         if source is None:
@@ -1208,8 +1233,8 @@ class Validator:
                                      f"folder and prints no message; move the file to {agents.name}/")
                 continue
             if not file.name.endswith(".agent.md") and agents.parent.name != ".claude":
-                self.warning(file, "agent files should end in .agent.md; other surfaces "
-                                   "may not load plain .md files from this directory")
+                self.info(file, "a plain .md file here loads as an agent; the usual ending .agent.md tells agents "
+                                "from notes")
             agent_id = self.validate_agent(file, agents)
             if agent_id:
                 if agent_id in ids:

@@ -53,7 +53,7 @@ plugin = args[args.index("--plugin-dir") + 1] if "--plugin-dir" in args else ""
 manifest = {}
 for place in ("plugin.json", ".plugin/plugin.json", ".github/plugin/plugin.json", ".claude-plugin/plugin.json"):
     if plugin and not manifest and Path(plugin, place).is_file():
-        manifest = json.loads(Path(plugin, place).read_text(encoding="utf-8"))
+        manifest = json.loads(Path(plugin, place).read_text(encoding="utf-8-sig"))
 rejected = mode.startswith("rejects the plugin")  # 1.0.124 does that silently, 1.0.129 says why
 if mode == "rejects the plugin and says why":
     print('Warning: Plugin manifest "plugin.json": field "author" must be an object (plugin rejected)', file=sys.stderr)
@@ -491,14 +491,40 @@ class IsolatedEnvTests(unittest.TestCase):
 
 class AgentDiscoveryTests(ProbeCase):
     def test_unreadable_plugin_json_is_reported_with_exit_status_2(self) -> None:
-        manifests = {"byte-order mark": b'\xef\xbb\xbf{"name": "demo"}', "invalid JSON": b"{nope",
-                     "no name": b'{"version": "1.0.0"}'}
+        manifests = {"invalid JSON": b"{nope", "no name": b'{"version": "1.0.0"}'}
         for label, content in manifests.items():
             with self.subTest(manifest=label):
                 (self.plugin / "plugin.json").write_bytes(content)
                 run = self.run_probe(self.plugin)
                 self.assertEqual(run.status, 2)
                 self.assertIn("cannot read plugin.json", run.errors)
+
+    def test_plugin_json_with_a_byte_order_mark_is_probed(self) -> None:
+        # Copilot CLI 1.0.107 and later load such a plugin; what an older one leaves out, the checks report.
+        manifest = self.plugin / "plugin.json"
+        manifest.write_bytes(b"\xef\xbb\xbf" + manifest.read_bytes())
+        run = self.run_probe(self.plugin, "--json")
+        self.assertEqual((run.status, run.report["plugin"]), (0, "demo"), run.errors)
+
+    def test_another_copilot_gets_a_cache_folder_of_its_own(self) -> None:
+        # A version that lands in the real cache is what the user's own `copilot` command starts from then on.
+        other = self.folder / "other" / "copilot"
+        other.parent.mkdir()
+        shutil.copy2(self.cli, other)
+
+        def caches(copilot: Path, **env: str) -> List[Optional[str]]:
+            before = len(self.calls())
+            run = self.run_probe(self.plugin, "--copilot", str(copilot), PATH=str(self.folder), **env)
+            self.assertEqual(run.status, 0, run.errors)
+            return sorted({call["settings"].get("COPILOT_CACHE_HOME") for call in self.calls()[before:]}, key=str)
+
+        with mock.patch.dict(os.environ):
+            os.environ.pop("COPILOT_CACHE_HOME", None)
+            self.assertEqual(caches(self.cli), [None])  # the installed one keeps the cache it already uses
+            self.assertEqual(caches(other, COPILOT_CACHE_HOME="mine"), ["mine"])
+            (temporary,) = caches(other)
+            self.assertIsNotNone(temporary)
+            self.assertFalse(Path(temporary).exists(), "the probe left its cache folder behind")
 
     def test_copilot_given_as_a_relative_path_runs_from_any_folder(self) -> None:
         # The probe runs the CLI from another folder, so a relative --copilot path must be resolved first.

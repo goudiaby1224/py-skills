@@ -397,6 +397,37 @@ class SkillTests(ValidatorCase):
         vague = write(self.root / "d" / "vague" / "SKILL.md", skill_md("vague", "Helps with PDFs."))
         self.assertFinding(self.run_validator(vague), "INFO", "does not say when")
 
+    def test_scripts_and_the_text_that_names_them(self) -> None:
+        folder = self.root / "skills" / "demo"
+        named = "`python3 <skill-dir>/scripts/run.py --all`"
+        write(folder / "scripts" / "run.py", "import helper\n")
+        write(folder / "scripts" / "helper.py", "")
+        write(folder / "scripts" / "sub" / "deep.py", "")
+        write(folder / "scripts" / "table.json", "{}")
+        everything = f"Run {named}, then `scripts/sub/deep.py`.\n"
+        gone = "SKILL.md names scripts/gone.py, which is not in the skill's folder"
+        cases = {
+            "all named": (everything, []),  # run.py imports helper.py, and table.json is no script
+            "in a link": (everything.replace(named, "[run](scripts/run.py)"), []),
+            "not named": ("Run `scripts/sub/deep.py`.\n", ["no file of the skill names this script, so agents will not "
+                                                           "run it; name it in SKILL.md, or remove it"]),
+            "missing": (everything + "```sh\npython3 scripts/gone.py\n```\n", [gone]),
+            "missing, with the folder": (everything + "Run `python3 \"<skill-dir>/scripts/gone.py\"`.\n", [gone]),
+            "missing, named twice": (everything + "`scripts/gone.py` `scripts/gone.py`\n", [gone]),
+            "of another folder": (everything + "Run `../other/scripts/gone.py` and `tools/scripts/gone.py`.\n", []),
+            "in a comment": (everything + "<!-- made by scripts/gone.py -->\n", []),
+        }
+        for label, (body, expected) in cases.items():
+            with self.subTest(label):
+                write(folder / "SKILL.md", skill_md("demo", body=body))
+                findings = [f for f in self.run_validator(folder) if f.path != "(run)"]
+                self.assertEqual([(f.level, f.message) for f in findings], [("WARNING", text) for text in expected])
+
+    def test_scripts_named_in_a_skill_without_scripts(self) -> None:
+        # Such a path mostly means a script of the user's project, so it is no reason for a warning.
+        path = write(self.root / "demo" / "SKILL.md", skill_md("demo", body="Run `scripts/build.py`.\n"))
+        self.assertEqual(self.run_validator(path), [])
+
     def test_structure_rules(self) -> None:
         no_fm = write(self.root / "a" / "no-fm" / "SKILL.md", "# No frontmatter\n")
         self.assertFinding(self.run_validator(no_fm), "ERROR", "missing YAML frontmatter")
@@ -1274,8 +1305,8 @@ class RepositoryTests(ValidatorCase):
                 self.assertEqual(self.run_validator(self.root / given), [])
                 self.assertEqual((self.counts["agents"], self.counts["skills"]), (agents, skills))
 
-    def test_plain_md_files_are_usual_in_the_claude_folder(self) -> None:
-        for folder, expected in ((".claude", []), (".github", ["WARNING"])):
+    def test_plain_md_agent_files_load_but_get_a_note_outside_the_claude_folder(self) -> None:
+        for folder, expected in ((".claude", []), (".github", ["INFO"])):
             write(self.root / folder / "agents" / "helper.md", agent_md("description: x"))
             with self.subTest(folder=folder):
                 self.assertEqual([f.level for f in self.run_validator(self.root / folder)], expected)

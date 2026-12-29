@@ -28,7 +28,7 @@ import tempfile
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import Any, Dict, List, NamedTuple, Optional, Set
+from typing import Any, Dict, List, NamedTuple, Optional, Set, Tuple, Type
 
 sys.dont_write_bytecode = True  # keep __pycache__ out of the shipped skill folder
 PROBE = (Path(__file__).resolve().parents[1] / "skills" / "authoring-copilot-agents-and-skills" / "scripts"
@@ -336,6 +336,9 @@ def name_facts(lab: Lab) -> List[Fact]:
         add_skill(make_plugin(plugin) / "skills", "search")
     add_agent(first, "of-plugin", 'name: Other Name\ndescription: "x"')
     add_agent(first, "in-subfolder", 'description: "x"', folder="com.github.copilot/agents/team")
+    plain = with_frontmatter('description: "x"', agent_body("plain"))
+    write(project / ".github" / "agents" / "plain.md", plain)
+    write(first / "com.github.copilot" / "agents" / "plain.md", plain)
 
     def sharing() -> str:
         shown = skill_list(here, "--plugin-dir", str(first), "--plugin-dir", str(second))
@@ -352,6 +355,8 @@ def name_facts(lab: Lab) -> List[Fact]:
              agent_outcome(here, first, "in-subfolder", "team--in-subfolder")),
         Fact("agent in a plugin's subfolder team, started as first:team--in-subfolder", DROPPED,
              agent_outcome(here, first, "in-subfolder", "first:team--in-subfolder")),
+        Fact("agent of a project in a plain .md file", LOADS, agent_outcome(here, first, "plain", "plain")),
+        Fact("agent of a plugin in a plain .md file", LOADS, agent_outcome(here, first, "plain", "first:plain")),
         Fact("a skill name that two plugins share", "first:search, second:search", of_plugins),
         Fact("the same name when the project has it too", "search", sharing()),
     ]
@@ -462,6 +467,55 @@ def skill_place_facts(lab: Lab) -> List[Fact]:
              entry(skill_list(inside, "--add-dir", str(added)), "of-added")),
         Fact("skill in a folder that COPILOT_SKILLS_DIRS names", "with its description",
              entry(skill_list(with_custom), "of-custom")),
+    ]
+
+
+def calling_handler(requests: List[Dict[str, Any]], calls: List[Tuple[str, Dict[str, str]]]) -> Type[Any]:
+    """Return a stub model that calls these tools one after the other before it answers like the probe's stub."""
+
+    class Caller(probe.make_handler(requests)):
+        def _stream(self, chunks: List[Dict[str, Any]]) -> None:
+            done = sum(message.get("role") == "tool" for message in requests[-1].get("messages", []))
+            if done < len(calls) and calls[done][0] in tool_names(requests[-1]):
+                name, arguments = calls[done]
+                call = {"index": 0, "id": f"call-{done}", "type": "function",
+                        "function": {"name": name, "arguments": json.dumps(arguments)}}
+                delta = {"role": "assistant", "content": None, "tool_calls": [call]}
+                chunks = [{**chunks[0], "choices": [{"index": 0, "delta": delta, "finish_reason": None}]},
+                          {**chunks[-1], "choices": [{"index": 0, "delta": {}, "finish_reason": "tool_calls"}]}]
+            super()._stream(chunks)
+
+    return Caller
+
+
+def skill_folder_facts(lab: Lab) -> List[Fact]:
+    """Measure what the CLI tells the model about a skill's folder, and where the commands of a skill run."""
+    plugin = make_plugin(lab.work / "with-script")
+    add_skill(plugin / "skills", "scripted")
+    write(plugin / "skills" / "scripted" / "scripts" / "tool.py", "")
+    add_agent(plugin, "preloading", 'description: "x"\nskills: ["scripted"]')
+    folder = str(plugin / "skills" / "scripted")
+    preloaded = probe.system_text(run_agent(lab, plugin, "preloading").request)
+    requests: List[Dict[str, Any]] = []
+    server = ThreadingHTTPServer(("127.0.0.1", 0), calling_handler(requests, [
+        ("skill", {"skill": "scripted"}), ("bash", {"command": "pwd", "description": "Show the folder"})]))
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    address = f"http://127.0.0.1:{server.server_address[1]}/v1"
+    try:
+        run_cli(lab._replace(env=dict(lab.env, COPILOT_PROVIDER_BASE_URL=address)), "--plugin-dir", str(plugin),
+                "--allow-all-tools", "-p", "Say one word.")
+    finally:
+        server.shutdown()
+        server.server_close()
+    sent = [str(message.get("content")) for message in (requests[-1]["messages"] if requests else [])]
+    ran_in = [text.split("\n")[0] for text in sent if text.startswith((folder, str(lab.cwd)))]
+    return [
+        Fact("folder and files of a skill that an agent's field skills names", "in the prompt",
+             "in the prompt" if folder in preloaded and "tool.py" in preloaded else "not in the prompt"),
+        Fact("folder and files of a skill that the model loads", "in the prompt",
+             "in the prompt" if any(folder in text and "tool.py" in text for text in sent) else "not in the prompt"),
+        Fact("folder in which a command runs after a skill was loaded", "the working folder",
+             {str(lab.cwd): "the working folder", folder: "the skill's folder"}.get("".join(ran_in), "unknown")),
     ]
 
 
@@ -696,7 +750,8 @@ def measure(copilot: str, work: Path) -> List[Fact]:
     try:
         return (alias_facts(lab) + schema_facts(lab) + agent_facts(lab) + name_facts(lab) + hook_facts(lab)
                 + program_facts(lab) + probe_facts(lab) + legacy_facts(lab) + settings_facts(lab)
-                + skill_facts(lab) + skill_place_facts(lab) + marketplace_facts(lab) + skill_list_facts(lab))
+                + skill_facts(lab) + skill_place_facts(lab) + skill_folder_facts(lab) + marketplace_facts(lab)
+                + skill_list_facts(lab))
     finally:
         server.shutdown()
         server.server_close()

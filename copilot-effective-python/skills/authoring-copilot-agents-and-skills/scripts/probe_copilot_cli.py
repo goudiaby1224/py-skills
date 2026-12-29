@@ -8,7 +8,9 @@ model. It reports the agents and skills the CLI discovers and, for one agent,
 the tools it receives and whether its instructions reached the system prompt.
 Copilot CLI 1.0.124 no longer prints its full agent list; there the report has
 the agents offered to the model, plus the one named with --agent.
-Your real ~/.copilot configuration and installed plugins are not touched.
+Your real ~/.copilot configuration and installed plugins are not touched. A CLI
+named with --copilot, other than the installed one, also gets a temporary cache
+folder (about 340 MB) unless COPILOT_CACHE_HOME is set.
 
 This is not a sandbox: Copilot CLI starts the hooks and MCP servers that a plugin
 or the probed agent defines, under your account, and connects to remote servers.
@@ -394,6 +396,8 @@ def run_probe(target: Target, agent: Optional[str], timeout: int, report: Dict[s
         server = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(store))
         threading.Thread(target=server.serve_forever, args=(0.05,), daemon=True).start()  # polls for the shutdown
         env = isolated_env(tmp_path / "home", server.server_address[1])
+        if not _is_installed_cli(target.exe):  # its version would become the one that `copilot` starts
+            env.setdefault("COPILOT_CACHE_HOME", str(tmp_path / "cache"))
         base = [target.exe, "--no-auto-update"] + ([] if target.repo_mode else ["--plugin-dir", str(target.root)])
         try:
             return run_checks(Session(base, env, work, timeout, store), target, agent, report)
@@ -403,6 +407,12 @@ def run_probe(target: Target, agent: Optional[str], timeout: int, report: Dict[s
         finally:
             server.shutdown()
             server.server_close()
+
+
+def _is_installed_cli(exe: str) -> bool:
+    """Whether exe is the file that the command `copilot` runs."""
+    installed = shutil.which("copilot")
+    return installed is not None and os.path.realpath(installed) == os.path.realpath(exe)
 
 
 def find_target(directory: Path, copilot: str) -> Optional[Target]:
@@ -424,9 +434,9 @@ def find_target(directory: Path, copilot: str) -> Optional[Target]:
 
 
 def _read_manifest(manifest: Path) -> Optional[Dict[str, Any]]:
-    """The fields of plugin.json, or None after printing why they cannot be used (a BOM, bad JSON, no name)."""
+    """The fields of plugin.json, or None after printing why they cannot be used (bad JSON, no name)."""
     try:
-        fields = json.loads(manifest.read_text(encoding="utf-8"))
+        fields = json.loads(manifest.read_text(encoding="utf-8-sig"))  # Copilot CLI accepts a byte-order mark
     except (OSError, ValueError) as exc:
         print(f"cannot read plugin.json: {exc}", file=sys.stderr)
         return None
