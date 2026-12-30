@@ -36,6 +36,7 @@ copilot-effective-python/
 ├── tests/                               # stdlib unittest suites (validator, probe, script shape, marketplace entry,
 │                                        # Python version claims) and measure_copilot_cli.py
 ├── COVERAGE.md
+├── LICENSE
 └── VALIDATION.md
 ```
 
@@ -137,7 +138,7 @@ python3 tests/measure_copilot_cli.py
 
 ## Scope and validation
 
-These skills are focused development guides. They do not copy the chapters and do not replace the book. They support requested implementation, refactoring, debugging, and review while preserving project contracts and authorization boundaries. Their metadata pre-approves no tool permissions.
+These skills are focused development guides. They do not copy the chapters and do not replace the book. This is an independent project, not affiliated with or endorsed by the book's author or publisher. They support requested implementation, refactoring, debugging, and review while preserving project contracts and authorization boundaries. Their metadata pre-approves no tool permissions.
 
 `VALIDATION.md` records what was checked and how:
 

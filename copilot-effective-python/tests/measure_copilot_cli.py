@@ -590,24 +590,26 @@ def legacy_facts(lab: Lab) -> List[Fact]:
 
 def settings_facts(lab: Lab) -> List[Fact]:
     """Measure whether a plugin loads that only a repository's .github/copilot/settings.json enables."""
-    market, project = make_marketplace(lab.work / "enabled-market"), lab.work / "enabling-project"
+    market = make_marketplace(lab.work / "enabled-market")
     add_agent(market / "tools", "valid", 'description: "x"')
-    write(project / ".git" / "HEAD", "ref: refs/heads/main\n")  # without a Git repository the file does not count
-    for folder in ("objects", "refs"):
-        (project / ".git" / folder).mkdir()
-    write(project / ".github" / "copilot" / "settings.json", json.dumps({
-        "extraKnownMarketplaces": {market.name: {"source": {"source": "directory", "path": str(market)}}},
-        "enabledPlugins": {f"tools@{market.name}": True}}))
     facts = []
-    for place, trusted, expected in (("folder that is not trusted", [], DROPPED),
-                                     ("trusted folder", [str(project.resolve())], LOADS)):
-        home = lab.work / f"settings-home-{len(trusted)}"
-        write(home / "config.json", json.dumps({"trustedFolders": trusted}))
+    for number, (place, in_git, trusted, expected) in enumerate((
+            ("Git repository that is not trusted", True, False, DROPPED),
+            ("trusted Git repository", True, True, LOADS), ("trusted folder without Git", False, True, DROPPED))):
+        home, project = lab.work / f"settings-home-{number}", lab.work / f"enabling-project-{number}"
+        if in_git:
+            write(project / ".git" / "HEAD", "ref: refs/heads/main\n")
+            for folder in ("objects", "refs"):
+                (project / ".git" / folder).mkdir()
+        write(project / ".github" / "copilot" / "settings.json", json.dumps({
+            "extraKnownMarketplaces": {market.name: {"source": {"source": "directory", "path": str(market)}}},
+            "enabledPlugins": {f"tools@{market.name}": True}}))
+        write(home / "config.json", json.dumps({"trustedFolders": [str(project.resolve())] if trusted else []}))
         here = lab._replace(env=dict(lab.env, COPILOT_HOME=str(home)), cwd=project)
         here.requests.clear()
         run_cli(here, "--agent", "tools:valid", "-p", "Say one word.")
         loaded = any(agent_body("valid") in probe.system_text(request) for request in here.requests)
-        facts.append(Fact(f"agent of a plugin that a repository's settings.json enables, in a {place}", expected,
+        facts.append(Fact(f"agent of a plugin that .github/copilot/settings.json enables, in a {place}", expected,
                           LOADS if loaded else DROPPED))
     return facts
 

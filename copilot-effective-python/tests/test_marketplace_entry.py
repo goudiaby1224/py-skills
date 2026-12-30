@@ -32,6 +32,12 @@ class MarketplaceEntry(unittest.TestCase):
         plugin = json.loads((PLUGIN_ROOT / "plugin.json").read_text(encoding="utf-8"))
         self.assertEqual([market["metadata"]["version"], market["plugins"][0]["version"]], [plugin["version"]] * 2)
 
+    def test_the_plugin_has_the_same_license_text(self) -> None:
+        """An installed copy holds only the plugin's folder."""
+        inside_plugin = PLUGIN_ROOT / "LICENSE"
+        self.assertTrue(inside_plugin.is_file())
+        self.assertEqual(inside_plugin.read_bytes(), (REPOSITORY / "LICENSE").read_bytes())
+
 
 if __name__ == "__main__":
     unittest.main()

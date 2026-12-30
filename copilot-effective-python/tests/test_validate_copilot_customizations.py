@@ -228,6 +228,7 @@ class MiniYamlTests(unittest.TestCase):
             with self.subTest(text=text):
                 self.assertEqual(vcc.MiniYaml(f"key: {text}\n").parse(), {"key": value})
         self.assertTrue(math.isnan(vcc.MiniYaml("key: .NaN\n").parse()["key"]))
+        self.assertNotIsInstance(vcc.MiniYaml(f"key: {'9' * 5000}\n").parse()["key"], str)
 
     def test_lists_in_brackets(self) -> None:
         for text, value in (("[don't, it's]", ["don't", "it's"]), ("['it''s # ]', x] # c", ["it's # ]", "x"]),
@@ -597,6 +598,13 @@ class SkillTests(ValidatorCase):
                     self.assertEqual([(f.level, f.line) for f in findings], [("ERROR", 6 + before.count("\n"))])
                     self.assertIn("'nope.md' does not exist", findings[0].message)
 
+    def test_names_too_long_for_the_file_system(self) -> None:
+        name = "x" * 300 + ".md"
+        self.assertFinding(self.link_findings(f"[x]({name})\n"), "ERROR", "does not exist")
+        write(self.root / "a" / "links" / "scripts" / "tool.py", '"""x"""\n')
+        findings = self.link_findings(f"Run scripts/tool.py, then scripts/{'x' * 300}.py.\n")
+        self.assertFinding(findings, "WARNING", "is not in the skill's folder")
+
     def test_absolute_links(self) -> None:
         for target in ("/etc/hosts", "C:\\docs\\a.md", "c:/docs/a.md"):
             with self.subTest(target=target):
@@ -945,8 +953,8 @@ class PluginTests(ValidatorCase):
     def test_places_from_which_nothing_loads(self) -> None:
         write(self.root / "outside" / "x.agent.md", agent_md("description: x"))
         for key, values in {"agents": (7, {}, ["agents", 7], "nowhere", ["agents/none.agent.md"], "../outside",
-                                       "plugin.json", str(self.root / "outside")),
-                            "skills": (7, {}, ["skills", 7], "nowhere", ["skills/s/SKILL.md"], "../outside")}.items():
+                                       "plugin.json", str(self.root / "outside"), "x" * 300),
+                            "skills": (7, {}, ["skills", 7], "nowhere", ["skills/s/SKILL.md"], "../outside", "x" * 300)}.items():
             for value in values:
                 with self.subTest(key=key, value=value):
                     findings = self.run_validator(self.make_legacy_plugin(**{key: value}))
@@ -1126,6 +1134,12 @@ class MarketplaceTests(ValidatorCase):
                 self.assertEqual(self.counts["plugins"], 1)
         self.assertFinding(self.list_plugin({"source": "./plugins/demo"}, metadata={"pluginRoot": "plugins"}),
                            "ERROR", "does not exist")
+
+    def test_source_with_a_name_too_long_for_the_file_system(self) -> None:
+        name = "x" * 300
+        for source, metadata in ((f"./{name}", {}), ("demo", {"pluginRoot": name})):
+            with self.subTest(metadata=metadata):
+                self.assertFinding(self.list_plugin({"source": source}, metadata=metadata), "ERROR", "does not exist")
 
     def test_source_outside_the_marketplace(self) -> None:
         folder, self.root = self.root, self.root / "market"

@@ -1,6 +1,6 @@
 # Validation record
 
-Version 2.1.0, validated 2026-12-23. Python checks ran on CPython 3.9.25, 3.10.21, 3.11.15, 3.12.15, 3.13.15, 3.14.10, and 3.15.2 (macOS arm64, via `uv`). Copilot checks ran on Copilot CLI 1.0.95, 1.0.108, 1.0.124, and 1.0.129. Version 2.0.1 was validated on 2026-12-19 with Copilot CLI 1.0.124, and version 2.0.0 on 2026-12-18 with 1.0.95, 1.0.108, and 1.0.124, both on the same interpreters.
+Version 2.1.0, validated 2026-12-23 to 2026-12-29. Python checks ran on CPython 3.9.25, 3.10.21, 3.11.15, 3.12.15, 3.13.15, 3.14.10, and 3.15.2 (macOS arm64, via `uv`). Copilot checks ran on Copilot CLI 1.0.95, 1.0.108, 1.0.124, and 1.0.129. Version 2.0.1 was validated on 2026-12-19 with Copilot CLI 1.0.124, and version 2.0.0 on 2026-12-18 with 1.0.95, 1.0.108, and 1.0.124, both on the same interpreters.
 
 The Python compatibility review and the authoring-agent tests below are from version 1.1.0, 2026-09-29 to 2026-09-30. They ran on CPython 3.9.25, 3.10.21, 3.11.15, 3.12.14, 3.13.15, 3.14.7, and 3.15.0rc2, and on Copilot CLI 1.0.86 and 1.0.89.
 
@@ -33,7 +33,16 @@ Copilot CLI drops many broken files without a message. These cases are errors no
 
 New warnings name a marketplace file below the root of its repository and a skill inside another skill's folder.
 
+Since 2026-12-24, the validator also checks:
+
+- **Marketplace files as strictly as the CLI.** One wrong field, or a missing owner, makes the CLI reject the whole marketplace, so each is an error. The rule for each field was measured on 1.0.95, 1.0.108, 1.0.124, and 1.0.129.
+- **The fields `agents` and `skills` of a legacy `plugin.json`.** It follows them, and reports names from which the CLI loads nothing.
+
 Four kinds of false alarms are gone: about version 1.1.0 of the Agent Plugins format, about marketplace files in `.plugin/` and `.claude-plugin/`, about YAML values that start on the line below their key, and about references such as `$COPILOT_MCP_API_KEY` in `headers`. The last two came up in a check of 226 agents and 487 skills from the public repository `github/awesome-copilot`. The validator now reads the frontmatter of all 713 files as PyYAML does.
+
+### The probe stops before it starts programs, and fails when something is missing
+
+Copilot CLI starts the hooks and MCP servers that a plugin or the probed agent defines, under the user's account. Since 2026-12-24, the probe names the files with such definitions and exits with status 2, unless `--run-programs` is given. It also fails when the CLI rejects the plugin, when a skill does not load, and when it cannot read the skill list; before, it reported success in these cases.
 
 ### Guidance
 
@@ -53,9 +62,9 @@ The rules for a pass were fixed before 73 runs of Claude Sonnet 5.5. One more ru
 
 ### Check of 2026-12-28: scripts that belong to a skill
 
-All 15 skills and the agent were read again and compared with the documentation of that day. The newest Copilot CLI was still 1.0.129; the checks ran on 1.0.124. Corrected:
+All 15 skills and the agent were read again and compared with the documentation of that day. The newest Copilot CLI was still 1.0.129; the checks of that day ran on 1.0.124. Corrected:
 
-- **Path of a skill's script:** the template in the reference ran `python3 scripts/...` from the repository root. That fails, because commands run in the user's working directory and not in the skill's folder. The template and the agent now write `<skill-dir>/scripts/...`. `tests/measure_copilot_cli.py` measures this too; it now has 156 statements, and none differs on 1.0.124. The new ones were not measured on other versions.
+- **Path of a skill's script:** the template in the reference ran `python3 scripts/...` from the repository root. That fails, because commands run in the user's working directory and not in the skill's folder. The template and the agent now write `<skill-dir>/scripts/...`. `tests/measure_copilot_cli.py` measures this too.
 - **Validator:** it warns when `SKILL.md` names a script that the skill lacks, and when no file of a skill names one of its scripts. Of 588 public skills, 63 with scripts, one got such a warning, and rightly. A plain `.md` agent file gets a note instead of a warning, because GitHub and VS Code document it and the CLI loads it.
 - **Probe:** it accepts a `plugin.json` with a byte-order mark, as the CLI does. Another CLI named with `--copilot` gets a temporary cache folder; before, its version could become the one that the user's `copilot` command starts.
 
@@ -69,6 +78,16 @@ New guidance was tested and not added. It said when to bundle a script, which ch
 | A script does the step that needs one | 3 of 3 | 3 of 3 | 3, against at most 1 |
 
 All 12 results pass their hidden checks on Python 3.9 and 3.15.2, the validator, and the probe, and none mentions this plugin or its chapter skills. The second measure is inconclusive, not a proof that the guidance is useless. Claude scored it by reading, without seeing which result had the guidance. The runs were told to read every skill that fits the task, so they do not show how often Copilot's models would open the chapter skills.
+
+### Release review of 2026-12-29
+
+A Claude agent that had not seen the work before read all changes since version 2.0.0 and found nothing that breaks the plugin. Corrected afterwards:
+
+- **Validator:** a file name of more than 255 characters in a link or manifest, or a number of more than 4,300 digits, ended it with a traceback. It now reports the file as missing and reads the number.
+- **License:** an installed copy contains only the plugin's folder, so that folder now holds the license text too. `tests/test_marketplace_entry.py` compares the two copies.
+- **This record:** outdated counts, and the changes of 2026-12-24 that it did not mention.
+
+`tests/measure_copilot_cli.py` now has 157 statements, and on 2026-12-29 none differed on 1.0.124 or 1.0.129, the newest version. The six added since 2026-12-28 were not measured on older versions: three on where a skill's files are, two on plain `.md` agents, and one on a `settings.json` outside a Git repository. The probe and an installation from the repository's folder also passed on 1.0.129.
 
 ## Changes in version 2.0.1
 
@@ -175,7 +194,7 @@ The fix gave the expected result on CLI 1.0.95, 1.0.108, and 1.0.124 for a norma
 - Run on the repository root, `skills/authoring-copilot-agents-and-skills/scripts/validate_copilot_customizations.py --strict` checks 1 plugin, 1 marketplace, 15 skills, and 1 agent. It reports 0 errors and 0 warnings under both Python 3.9 and 3.15.2.
 - **Frontmatter.** Every `SKILL.md` frontmatter contains exactly `name` and `description`, and each name matches its folder. The agent's frontmatter has `name`, `description`, and `tools`, using documented aliases only.
 - **Item coverage.** All Items 1-125 occur in chapter-specific decision guidance, in their correct chapter; the revisions kept every item number.
-- **Size.** Each chapter skill has 822-1152 words and is well under 500 lines. The agent body has about 9,400 characters, against the cloud agent's 30,000-character limit.
+- **Size.** Each chapter skill has 822-1152 words and is well under 500 lines. The agent body has about 10,100 characters, against the cloud agent's 30,000-character limit.
 - **Contents.** Chapter skill folders contain only `SKILL.md`. The authoring skill adds `references/` and `scripts/`. Both scripts use only the standard library and follow the helper-script contract, which `tests/test_bundled_script_shape.py` checks.
 
 ## Python 3.9-3.15 compatibility review
@@ -215,7 +234,7 @@ Examples of what changed:
 - `unittest` aliases were removed in 3.12, and `Mock` assertion typos behave differently from 3.12.
 - mypy 2.x cannot target Python 3.9.
 
-`tests/test_version_claims.py` turns 119 of the skills' version claims into regression checks, each tagged with its chapter and item. It passes on all seven interpreters. Run it again with each new Python release.
+`tests/test_version_claims.py` turns 121 of the skills' version claims into regression checks, each tagged with its chapter and item. It passes on all seven interpreters. Run it again with each new Python release.
 
 ## Copilot authoring agent and skill
 
@@ -235,7 +254,7 @@ Examples of what changed:
   - The probe exited 0 when skills failed to load.
   - The Python-floor check depended on the running interpreter.
   - Description lengths were counted in code points instead of UTF-16 units.
-- **Tests.** `tests/` holds 91 tests and passes on all seven interpreters. The validator tests include a differential test of the built-in YAML parser against PyYAML, covering both accepted and rejected inputs; it ran and passed where PyYAML is installed.
+- **Tests.** `tests/` holds 180 tests and passes on all seven interpreters. The validator tests include a differential test of the built-in YAML parser against PyYAML, covering both accepted and rejected inputs; it ran and passed where PyYAML is installed.
 - **Copilot CLI observations.** These were made on CLI 1.0.86 and 1.0.89 with the probe: a throwaway `COPILOT_HOME`, a local stand-in for the model, and no model quota. Three have changed since: 1.0.124 grants `grep` and `glob` for `search` alone, and it loads the agents of a plugin whose `plugin.json` has a byte-order mark; 1.0.129 no longer loads an Agent Plugins plugin's skills from grouping folders. `tests/measure_copilot_cli.py` measures these observations again.
   - Agent loading:
     - An Agent Plugins 1.0 plugin loads agents only from `com.github.copilot/agents/`; a root `agents/` folder and an `agents` manifest field are ignored.

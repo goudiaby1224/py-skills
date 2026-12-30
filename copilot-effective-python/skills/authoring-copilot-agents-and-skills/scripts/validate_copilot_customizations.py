@@ -138,7 +138,10 @@ def _typed(text: str) -> Any:
     if text in ("false", "False", "FALSE"):
         return False
     if _INT.fullmatch(text):
-        return int(text, 0)
+        try:
+            return int(text, 0)
+        except ValueError:  # Python refuses to read more than 4,300 decimal digits
+            return float(text)
     if _FLOAT.fullmatch(text):
         return float(re.sub(r"\.(?=[in])", "", text.lower()))  # Python writes .inf and .nan without the dot
     return text
@@ -1137,7 +1140,7 @@ class Validator:
             name = target.split("#", 1)[0]
             if name.startswith("/") or re.match(r"^[A-Za-z]:[\\/]", name):
                 self.warning(path, f"link {target!r} uses an absolute local path", line)
-            elif name and not (folder / name).exists() and not (folder / unquote(name)).exists():
+            elif name and not os.path.exists(folder / name) and not os.path.exists(folder / unquote(name)):
                 self.error(path, f"link target {name!r} does not exist relative to {self._rel(folder)}", line)
 
     def _check_skill_files(self, folder: Path) -> None:
@@ -1156,7 +1159,7 @@ class Validator:
         shown = re.sub(r"<!--.*?(?:-->|\Z)", lambda left_out: "\n" * left_out.group().count("\n"), body, flags=re.DOTALL)
         first = {found.group(1): found.start() for found in reversed(list(SCRIPT_PATH.finditer(shown)))}
         for name, start in sorted(first.items(), key=lambda item: item[1]):
-            if not (folder / name).exists():
+            if not os.path.exists(folder / name):
                 self.warning(skill, f"SKILL.md names {name}, which is not in the skill's folder",
                              body_line + shown.count("\n", 0, start))
         texts = {file: file.read_text(encoding="utf-8", errors="replace") for file in sorted(folder.rglob("*"))
@@ -1523,7 +1526,7 @@ class Validator:
         places = []
         for item in [data[key]] if _is_text(data[key]) else data[key]:
             place = Path(os.path.normpath(root / item))
-            usable = place.is_dir() or key == "agents" and place.is_file() and place.suffix == ".md"
+            usable = os.path.isdir(place) or key == "agents" and os.path.isfile(place) and place.suffix == ".md"
             if usable and root in (place, *place.parents):
                 places.append(place)
             else:
@@ -1664,7 +1667,7 @@ class Validator:
             self.error(path, f"{label}.source {source!r} is outside the marketplace; Copilot CLI does not install "
                              "the plugin")
             return
-        if not folder.is_dir():
+        if not os.path.isdir(folder):
             self.error(path, f"{label}.source {source!r} does not exist relative to {self._rel(root / plugin_root)}")
             return
         manifest = _plugin_file(folder)
