@@ -268,12 +268,12 @@ Examples of what changed:
 ## Plugin packaging
 
 - **Manifest.** `plugin.json` uses the Agent Plugins 1.0 schema. `.github/plugin/marketplace.json` at the repository root lists the plugin with `"source": "./copilot-effective-python"`. `tests/test_marketplace_entry.py` checks that the source exists and that both files name the same version.
-- **Install check.** The check ran on 2026-12-23 with Copilot CLI 1.0.95, 1.0.124, and 1.0.129 in an isolated `COPILOT_HOME`. `plugin marketplace add` with the repository root, followed by `plugin install effective-python@effective-python-marketplace`, reported "Installed 15 skills", and `plugin list` showed v2.1.0. The agent was available as `effective-python:copilot-agent-skill-author`, and its bare ID was rejected. The real `~/.copilot/installed-plugins` was unchanged.
+- **Install check.** The check ran on 2026-12-23 with Copilot CLI 1.0.95, 1.0.124, and 1.0.129 in an isolated `COPILOT_HOME`. `plugin marketplace add` with the repository root, followed by `plugin install effective-python@effective-python-marketplace`, reported "Installed 15 skills", and `plugin list` showed v2.1.0. The agent was available as `effective-python:copilot-agent-skill-author`, and its bare ID was rejected. The real `~/.copilot/installed-plugins` was unchanged. On 2026-12-29, Copilot CLI 1.0.129 also installed the plugin from this repository on GitHub, from the branch that became this version. The installed files were identical to the commit, and the probe passed on them.
 - **Earlier cleanup.** Version 1.0.0 removed the ZIP archives and the duplicate `.github/skills/` copies, which were byte-identical to `skills/`.
 
 ## Limits
 
-- **Surfaces not exercised:** VS Code, the Copilot cloud agent, organization-level agents, and installation from a GitHub-hosted marketplace.
+- **Surfaces not exercised:** VS Code, the Copilot cloud agent, and organization-level agents.
 - **No real model sessions.** The probe uses a stub model, so it proves loading, tool resolution, and prompt assembly, not that a real model selects a skill or follows its guidance. Copilot quota was unavailable during this work. All agent runs used Claude Sonnet, not Copilot. The second round for version 2.0.0 used the new skill names: in 49 of 51 runs the agent picked at least one skill that fits the task, and in 2 it read none. Whether Copilot's models choose as well is untested; the descriptions, which Copilot matches against the request, did not change.
 - **Web tools untested.** Offline mode disables web tools, so the `web` alias was not observed.
 - **One platform.** Python probes ran only on macOS arm64. Linux- and Windows-specific claims, such as the `multiprocessing` start method, rest on CPython source and documentation.
